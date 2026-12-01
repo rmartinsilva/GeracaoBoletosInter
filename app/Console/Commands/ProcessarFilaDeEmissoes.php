@@ -9,14 +9,19 @@ use Throwable;
 
 class ProcessarFilaDeEmissoes extends Command
 {
-    protected $signature = 'cobrancas:processar-fila';
+    protected $signature = 'cobrancas:processar-fila {--lote= : Quantidade máxima por etapa (PDFs e novas emissões)}';
 
-    protected $description = 'Envia ao Banco Inter a próxima cobrança da fila';
+    protected $description = 'Processa um lote da fila: conclui boletos emitidos e solicita novas cobranças ao Banco Inter';
 
     public function handle(): int
     {
+        $opcaoLote = $this->option('lote');
+        $tamanhoLote = is_numeric($opcaoLote)
+            ? max(1, (int) $opcaoLote)
+            : EmissorDeCobrancas::TAMANHO_LOTE;
+
         try {
-            $resumo = $this->laravel->make(EmissorDeCobrancas::class)->processarProxima();
+            $resumo = $this->laravel->make(EmissorDeCobrancas::class)->processarLote($tamanhoLote);
         } catch (Throwable $excecao) {
             $inter = $this->excecaoInter($excecao);
 

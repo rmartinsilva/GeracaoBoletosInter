@@ -116,7 +116,7 @@ class PainelGeracaoCobrancaTest extends TestCase
 
         $this->comoAdmin()->post(route('cobrancas.gerar'))
             ->assertRedirect(route('painel.dashboard'))
-            ->assertSessionHas('success', '1 cobrança entrou na fila. O banco recebe uma a cada minuto.');
+            ->assertSessionHas('success', '1 cobrança entrou na fila. O banco processa em lotes de 5.');
 
         $this->artisan('cobrancas:processar-fila')->assertOk();
 
@@ -150,7 +150,7 @@ class PainelGeracaoCobrancaTest extends TestCase
 
         $this->comoAdmin()->post(route('cobrancas.gerar'))
             ->assertRedirect(route('painel.dashboard'))
-            ->assertSessionHas('success', '1 cobrança entrou na fila. O banco recebe uma a cada minuto.');
+            ->assertSessionHas('success', '1 cobrança entrou na fila. O banco processa em lotes de 5.');
 
         $this->artisan('cobrancas:processar-fila')->assertOk();
 

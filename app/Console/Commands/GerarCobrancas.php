@@ -9,7 +9,7 @@ use Throwable;
 
 class GerarCobrancas extends Command
 {
-    protected $signature = 'cobrancas:gerar';
+    protected $signature = 'cobrancas:gerar {--automatica : Executa apenas se a rotina diária ainda não rodou hoje}';
 
     protected $description = 'Coloca na fila os boletos do dia e os que ainda precisam de e-mail';
 
@@ -17,7 +17,9 @@ class GerarCobrancas extends Command
     {
         try {
             $emissor = $this->laravel->make(EmissorDeCobrancas::class);
-            $resumo = $emissor->executar();
+            $resumo = $this->option('automatica')
+                ? $emissor->executarAutomatica()
+                : $emissor->executar();
         } catch (Throwable $excecao) {
             $inter = $this->excecaoInter($excecao);
 
@@ -28,6 +30,12 @@ class GerarCobrancas extends Command
             $this->components->error($inter->getMessage());
 
             return self::FAILURE;
+        }
+
+        if ($resumo === null) {
+            $this->line('Rotina diária já executada hoje.');
+
+            return self::SUCCESS;
         }
 
         $this->line('Na fila: '.$resumo['enfileiradas']);

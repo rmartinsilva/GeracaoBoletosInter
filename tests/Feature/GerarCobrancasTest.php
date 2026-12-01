@@ -294,14 +294,24 @@ class GerarCobrancasTest extends TestCase
         $this->assertSame(0, $this->postsDeEmissao());
     }
 
-    public function test_comando_roda_todo_dia_as_oito_em_brasilia(): void
+    public function test_comando_roda_todo_dia_a_partir_das_oito_em_brasilia(): void
     {
         $evento = collect(app(Schedule::class)->events())
-            ->first(fn ($evento) => str_contains((string) $evento->command, 'cobrancas:gerar'));
+            ->first(fn ($evento) => str_contains((string) $evento->command, 'cobrancas:gerar --automatica'));
 
         $this->assertNotNull($evento);
-        $this->assertSame('0 8 * * *', $evento->expression);
+        $this->assertSame('* 8-23 * * *', $evento->expression);
         $this->assertSame('America/Sao_Paulo', $evento->timezone);
+
+        $this->travelTo('2031-06-05 10:59:00');
+        $this->assertFalse($evento->isDue(app()));
+
+        $this->travelTo('2031-06-05 11:17:00');
+        $this->assertTrue($evento->isDue(app()));
+        $this->assertTrue($evento->filtersPass(app()));
+
+        ConfiguracaoCobranca::atual()->update(['ultima_geracao_automatica' => '2031-06-05']);
+        $this->assertFalse($evento->filtersPass(app()));
 
         $fila = collect(app(Schedule::class)->events())
             ->first(fn ($evento) => str_contains((string) $evento->command, 'cobrancas:processar-fila'));
@@ -311,10 +321,38 @@ class GerarCobrancasTest extends TestCase
         $this->assertSame('America/Sao_Paulo', $fila->timezone);
     }
 
-    public function test_lote_sai_uma_cobranca_por_minuto(): void
+    public function test_geracao_automatica_roda_uma_vez_no_dia_e_recupera_dia_perdido(): void
+    {
+        ConfiguracaoCobranca::atual()->update(['ultima_geracao_automatica' => '2031-06-04']);
+        $cliente = Cliente::factory()->comPagador()->create();
+        Assinatura::factory()->create([
+            'cliente_id' => $cliente->id,
+            'dia_vencimento' => 10,
+            'dia_geracao' => 5,
+            'data_inicio' => '2031-01-10',
+            'valor' => 150,
+        ]);
+
+        $this->travelTo('2031-06-06 11:17:00');
+
+        $this->artisan('cobrancas:gerar --automatica')
+            ->expectsOutputToContain('Na fila: 1')
+            ->assertOk();
+
+        $this->assertSame('2031-06-06', ConfiguracaoCobranca::atual()->ultima_geracao_automatica?->toDateString());
+        $this->assertSame(1, Lancamento::query()->count());
+
+        $this->travel(15)->minutes();
+
+        $this->artisan('cobrancas:gerar --automatica')
+            ->expectsOutputToContain('Rotina diária já executada hoje.')
+            ->assertOk();
+    }
+
+    public function test_lote_emite_ate_cinco_cobrancas_por_interacao(): void
     {
         $this->travelTo('2031-06-05 15:00:00');
-        Cliente::factory()->comPagador()->count(2)->create()->each(function (Cliente $cliente): void {
+        Cliente::factory()->comPagador()->count(7)->create()->each(function (Cliente $cliente): void {
             Assinatura::factory()->create([
                 'cliente_id' => $cliente->id,
                 'dia_vencimento' => 10,
@@ -323,21 +361,16 @@ class GerarCobrancasTest extends TestCase
                 'valor' => 150,
             ]);
         });
-        $codigos = [
-            '497f6eca-6276-4993-bfeb-53cbbbba6f08',
-            '11111111-6276-4993-bfeb-53cbbbba6f08',
-        ];
         $indice = 0;
-        Http::fake(function (Request $request) use (&$indice, $codigos) {
+        Http::fake(function (Request $request) use (&$indice) {
             if (str_ends_with($request->url(), '/oauth/v2/token')) {
                 return Http::response(['access_token' => 'token-teste', 'expires_in' => 3600]);
             }
 
             if ($request->method() === 'POST' && str_ends_with($request->url(), '/cobranca/v3/cobrancas')) {
-                $codigo = $codigos[$indice];
                 $indice++;
 
-                return Http::response(['codigoSolicitacao' => $codigo]);
+                return Http::response(['codigoSolicitacao' => sprintf('497f6eca-6276-4993-bfeb-53cbbbba6f%02d', $indice)]);
             }
 
             if (str_ends_with($request->url(), '/pdf')) {
@@ -352,26 +385,28 @@ class GerarCobrancasTest extends TestCase
         });
 
         $this->artisan('cobrancas:gerar')
-            ->expectsOutputToContain('Na fila: 2')
+            ->expectsOutputToContain('Na fila: 7')
             ->assertOk();
 
-        $horarios = FilaEmissao::query()->orderBy('disponivel_em')->pluck('disponivel_em');
-        $this->assertCount(2, $horarios);
-        $this->assertEquals(60, (int) abs($horarios[0]->diffInSeconds($horarios[1])));
+        $this->artisan('cobrancas:processar-fila')
+            ->expectsOutputToContain('Emitidas: 5')
+            ->expectsOutputToContain('E-mails enviados: 5')
+            ->assertOk();
+        $this->assertSame(5, $this->postsDeEmissao());
+        Mail::assertSentCount(5);
 
-        $this->artisan('cobrancas:processar-fila')->assertOk();
-        $this->assertSame(1, $this->postsDeEmissao());
-
-        $this->travel(1)->minutes();
-        $this->artisan('cobrancas:processar-fila')->assertOk();
-        $this->assertSame(2, $this->postsDeEmissao());
-        Mail::assertSentCount(2);
+        $this->artisan('cobrancas:processar-fila')
+            ->expectsOutputToContain('Emitidas: 2')
+            ->expectsOutputToContain('E-mails enviados: 2')
+            ->assertOk();
+        $this->assertSame(7, $this->postsDeEmissao());
+        Mail::assertSentCount(7);
     }
 
     public function test_boleto_em_processamento_nao_segura_a_proxima_emissao(): void
     {
         $this->travelTo('2031-06-05 15:01:00');
-        Cliente::factory()->comPagador()->count(2)->create()->each(function (Cliente $cliente): void {
+        Cliente::factory()->comPagador()->count(6)->create()->each(function (Cliente $cliente): void {
             Assinatura::factory()->create([
                 'cliente_id' => $cliente->id,
                 'dia_vencimento' => 10,
@@ -389,7 +424,7 @@ class GerarCobrancasTest extends TestCase
             if ($request->method() === 'POST' && str_ends_with($request->url(), '/cobranca/v3/cobrancas')) {
                 $posts++;
 
-                return Http::response(['codigoSolicitacao' => sprintf('11111111-1111-1111-1111-11111111111%d', $posts)]);
+                return Http::response(['codigoSolicitacao' => sprintf('11111111-1111-1111-1111-1111111111%02d', $posts)]);
             }
 
             if (str_ends_with($request->url(), '/pdf')) {
@@ -403,27 +438,52 @@ class GerarCobrancasTest extends TestCase
 
         $this->artisan('cobrancas:gerar')->assertOk();
         $this->artisan('cobrancas:processar-fila')
-            ->expectsOutputToContain('Aguardando o boleto: 1')
+            ->expectsOutputToContain('Emitidas: 5')
+            ->expectsOutputToContain('Aguardando o boleto: 5')
             ->assertOk();
 
-        $this->assertSame(1, $this->postsDeEmissao());
+        $this->assertSame(5, $this->postsDeEmissao());
         Mail::assertNothingSent();
 
         $this->travel(1)->minutes();
         $this->artisan('cobrancas:processar-fila')
-            ->expectsOutputToContain('Aguardando o boleto: 1')
+            ->expectsOutputToContain('Emitidas: 1')
+            ->expectsOutputToContain('Aguardando o boleto: 6')
             ->assertOk();
 
-        $this->assertSame(2, $this->postsDeEmissao());
-        $this->assertSame(2, Lancamento::query()->whereNotNull('codigo_solicitacao')->count());
+        $this->assertSame(6, $this->postsDeEmissao());
+        $this->assertSame(6, Lancamento::query()->whereNotNull('codigo_solicitacao')->count());
         Mail::assertNothingSent();
     }
 
-    public function test_boleto_pronto_fura_a_fila_da_emissao(): void
+    public function test_boleto_pronto_fura_a_fila_das_cobrancas_ja_solicitadas(): void
     {
         $this->travelTo('2031-06-05 15:01:00');
         $cliente = Cliente::factory()->comPagador()->create();
-        $assinatura = Assinatura::factory()->create([
+
+        for ($indice = 1; $indice <= 5; $indice++) {
+            $assinatura = Assinatura::factory()->create([
+                'cliente_id' => $cliente->id,
+                'dia_vencimento' => 10,
+                'dia_geracao' => 5,
+                'data_inicio' => '2031-01-10',
+                'valor' => 100 + $indice,
+            ]);
+            $aguardando = Lancamento::factory()->create([
+                'assinatura_id' => $assinatura->id,
+                'competencia' => '2031-06-01',
+                'vencimento' => '2031-06-10',
+                'valor' => 100 + $indice,
+                'codigo_solicitacao' => sprintf('33333333-3333-3333-3333-3333333333%02d', $indice),
+            ]);
+            FilaEmissao::query()->create([
+                'lancamento_id' => $aguardando->id,
+                'disponivel_em' => now(),
+                'prioridade' => false,
+            ]);
+        }
+
+        $assinaturaPrioritaria = Assinatura::factory()->create([
             'cliente_id' => $cliente->id,
             'dia_vencimento' => 10,
             'dia_geracao' => 5,
@@ -431,7 +491,7 @@ class GerarCobrancasTest extends TestCase
             'valor' => 150,
         ]);
         $pronto = Lancamento::factory()->create([
-            'assinatura_id' => $assinatura->id,
+            'assinatura_id' => $assinaturaPrioritaria->id,
             'competencia' => '2031-06-01',
             'vencimento' => '2031-06-10',
             'valor' => 150,
@@ -442,67 +502,22 @@ class GerarCobrancasTest extends TestCase
             'disponivel_em' => now(),
             'prioridade' => true,
         ]);
-        Assinatura::factory()->create([
-            'cliente_id' => Cliente::factory()->comPagador()->create()->id,
-            'dia_vencimento' => 10,
-            'dia_geracao' => 5,
-            'data_inicio' => '2031-01-10',
-            'valor' => 80,
-        ]);
-        $this->fingirBoletoPronto();
 
-        $this->artisan('cobrancas:gerar')->assertOk();
-        $this->artisan('cobrancas:processar-fila')
-            ->expectsOutputToContain('E-mails enviados: 1')
-            ->assertOk();
-
-        $this->assertSame(0, $this->postsDeEmissao());
-        $this->assertNotNull($pronto->fresh()->email_enviado_em);
-    }
-
-    public function test_a_cada_cinco_minutos_consulta_um_boleto_em_processamento(): void
-    {
-        $this->travelTo('2031-06-05 15:00:00');
-        $cliente = Cliente::factory()->comPagador()->create();
-        $assinatura = Assinatura::factory()->create([
-            'cliente_id' => $cliente->id,
-            'dia_vencimento' => 10,
-            'dia_geracao' => 5,
-            'data_inicio' => '2031-01-10',
-        ]);
-        $esperando = Lancamento::factory()->create([
-            'assinatura_id' => $assinatura->id,
-            'competencia' => '2031-06-01',
-            'vencimento' => '2031-06-10',
-            'codigo_solicitacao' => self::CODIGO,
-        ]);
-        $novo = Lancamento::factory()->create([
-            'assinatura_id' => Assinatura::factory()->create([
-                'cliente_id' => $cliente->id,
-                'dia_vencimento' => 10,
-                'dia_geracao' => 5,
-                'data_inicio' => '2031-01-10',
-            ])->id,
-            'competencia' => '2031-06-01',
-            'vencimento' => '2031-06-10',
-        ]);
-        FilaEmissao::query()->create([
-            'lancamento_id' => $esperando->id,
-            'disponivel_em' => now(),
-            'prioridade' => false,
-        ]);
-        FilaEmissao::query()->create([
-            'lancamento_id' => $novo->id,
-            'disponivel_em' => now(),
-            'prioridade' => false,
-        ]);
         Http::fake(function (Request $request) {
             if (str_ends_with($request->url(), '/oauth/v2/token')) {
                 return Http::response(['access_token' => 'token-teste', 'expires_in' => 3600]);
             }
 
-            if ($request->method() === 'POST' && str_ends_with($request->url(), '/cobranca/v3/cobrancas')) {
-                return Http::response(['codigoSolicitacao' => '22222222-2222-2222-2222-222222222222']);
+            if (str_contains($request->url(), self::CODIGO.'/pdf')) {
+                return Http::response(['pdf' => base64_encode('%PDF-1.4')]);
+            }
+
+            if (str_ends_with($request->url(), self::CODIGO)) {
+                return Http::response([
+                    'cobranca' => ['situacao' => 'A_RECEBER'],
+                    'boleto' => ['linhaDigitavel' => '34191', 'nossoNumero' => '17'],
+                    'pix' => ['pixCopiaECola' => '000201'],
+                ]);
             }
 
             return Http::response([
@@ -511,17 +526,99 @@ class GerarCobrancasTest extends TestCase
         });
 
         $this->artisan('cobrancas:processar-fila')
-            ->expectsOutputToContain('Aguardando o boleto: 1')
+            ->expectsOutputToContain('E-mails enviados: 1')
             ->assertOk();
 
-        $this->assertSame(0, $this->postsDeEmissao());
-        $this->assertNull($novo->fresh()->codigo_solicitacao);
+        $this->assertNotNull($pronto->fresh()->email_enviado_em);
+    }
 
-        $this->travel(1)->minutes();
-        $this->artisan('cobrancas:processar-fila')->assertOk();
+    public function test_proxima_interacao_recupera_pdfs_do_lote_anterior_e_ja_pede_novo_lote_de_cinco(): void
+    {
+        $this->travelTo('2031-06-05 11:03:00');
+        Cliente::factory()->comPagador()->count(8)->create()->each(function (Cliente $cliente): void {
+            Assinatura::factory()->create([
+                'cliente_id' => $cliente->id,
+                'dia_vencimento' => 10,
+                'dia_geracao' => 5,
+                'data_inicio' => '2031-01-10',
+                'valor' => 150,
+            ]);
+        });
 
-        $this->assertSame(1, $this->postsDeEmissao());
-        $this->assertNotNull($novo->fresh()->codigo_solicitacao);
+        $sequencia = 0;
+        $consultasPorCodigo = [];
+
+        Http::fake(function (Request $request) use (&$sequencia, &$consultasPorCodigo) {
+            if (str_ends_with($request->url(), '/oauth/v2/token')) {
+                return Http::response(['access_token' => 'token-teste', 'expires_in' => 3600]);
+            }
+
+            if ($request->method() === 'POST' && str_ends_with($request->url(), '/cobranca/v3/cobrancas')) {
+                $sequencia++;
+
+                return Http::response([
+                    'codigoSolicitacao' => sprintf('44444444-4444-4444-4444-4444444444%02d', $sequencia),
+                ]);
+            }
+
+            if (str_ends_with($request->url(), '/pdf')) {
+                return Http::response(['pdf' => base64_encode('%PDF-1.4')]);
+            }
+
+            $partes = explode('/', $request->url());
+            $codigo = end($partes);
+            $consultasPorCodigo[$codigo] = ($consultasPorCodigo[$codigo] ?? 0) + 1;
+
+            if ($consultasPorCodigo[$codigo] === 1) {
+                return Http::response([
+                    'cobranca' => ['situacao' => 'EM_PROCESSAMENTO'],
+                ]);
+            }
+
+            return Http::response([
+                'cobranca' => ['situacao' => 'A_RECEBER'],
+                'boleto' => ['linhaDigitavel' => '34191', 'nossoNumero' => '17'],
+                'pix' => ['pixCopiaECola' => '000201'],
+            ]);
+        });
+
+        $this->artisan('cobrancas:gerar --automatica')
+            ->expectsOutputToContain('Na fila: 8')
+            ->assertOk();
+
+        $this->artisan('cobrancas:processar-fila')
+            ->expectsOutputToContain('Emitidas: 5')
+            ->expectsOutputToContain('E-mails enviados: 0')
+            ->expectsOutputToContain('Aguardando o boleto: 5')
+            ->assertOk();
+
+        $this->assertSame(5, $this->postsDeEmissao());
+        Mail::assertNothingSent();
+
+        $this->travel(5)->minutes();
+
+        $this->artisan('cobrancas:processar-fila')
+            ->expectsOutputToContain('Emitidas: 3')
+            ->expectsOutputToContain('E-mails enviados: 5')
+            ->expectsOutputToContain('Aguardando o boleto: 3')
+            ->assertOk();
+
+        $this->assertSame(8, $this->postsDeEmissao());
+        Mail::assertSentCount(5);
+
+        $this->travel(5)->minutes();
+
+        $this->artisan('cobrancas:processar-fila')
+            ->expectsOutputToContain('Emitidas: 0')
+            ->expectsOutputToContain('E-mails enviados: 3')
+            ->expectsOutputToContain('Aguardando o boleto: 0')
+            ->assertOk();
+
+        Mail::assertSentCount(8);
+
+        $this->artisan('cobrancas:processar-fila')
+            ->expectsOutputToContain('Fila vazia.')
+            ->assertOk();
     }
 
     private function fingirBoletoPronto(): void

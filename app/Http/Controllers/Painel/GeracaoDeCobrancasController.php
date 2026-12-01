@@ -58,7 +58,7 @@ class GeracaoDeCobrancasController extends PainelController
             ? '1 cobrança entrou na fila.'
             : $resumo['enfileiradas'].' cobranças entraram na fila.';
 
-        return $quantidade.' O banco recebe uma a cada minuto.';
+        return $quantidade.' O banco processa em lotes de '.EmissorDeCobrancas::TAMANHO_LOTE.'.';
     }
 
     private function excecaoInter(Throwable $excecao): ?ExcecaoInter

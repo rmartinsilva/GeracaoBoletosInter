@@ -16,6 +16,7 @@ use App\Repositories\Contracts\AssinaturaRepositoryInterface;
 use App\Repositories\Contracts\LancamentoRepositoryInterface;
 use App\Services\Inter\Contracts\CobrancaInterInterface;
 use App\Services\Inter\ExcecaoInter;
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
@@ -23,16 +24,20 @@ use Illuminate\Support\Facades\Storage;
 use Throwable;
 
 /**
- * No dia de geração emite o boleto da assinatura e, assim que o Inter devolve o PDF, envia o e-mail.
- * A emissão é assíncrona: uma cobrança pedida hoje pode só ter boleto na próxima execução.
+ * No dia de geração coloca os boletos da assinatura na fila e processa em lotes.
+ * A cada interação da fila, recupera o PDF e envia o e-mail de até 5 cobranças já solicitadas
+ * e já pede ao Banco Inter um novo lote de até 5 emissões novas.
  * Cobrança de assinatura que já falhou é tentada de novo em qualquer dia.
- * O lote não chama o banco de uma vez: cada cobrança entra na fila e sai uma por minuto.
  */
 class EmissorDeCobrancas
 {
+    public const TAMANHO_LOTE = 5;
+
     private const DIAS_AGENDA = 30;
 
-    private const ESPERA_PROCESSAMENTO_MINUTOS = 5;
+    private const DIAS_RECUPERACAO_AUTOMATICA = 7;
+
+    private const TEMPO_MAXIMO_LOTE_SEGUNDOS = 50;
 
     public function __construct(
         private AssinaturaRepositoryInterface $assinaturas,
@@ -48,20 +53,116 @@ class EmissorDeCobrancas
      */
     public function executar(): array
     {
-        $resumo = ['enfileiradas' => 0, 'falhas' => 0];
         $hoje = $this->dataHora->agora()->toDateString();
+
+        return $this->executarParaDias([$hoje], $hoje);
+    }
+
+    /**
+     * Roda a geração automática uma única vez por dia (e recupera dias anteriores perdidos pelo cron).
+     *
+     * @return array{enfileiradas: int, falhas: int}|null
+     */
+    public function executarAutomatica(): ?array
+    {
+        $hoje = $this->dataHora->agora()->toDateString();
+        $configuracao = ConfiguracaoCobranca::atual();
+        $ultima = $configuracao->ultima_geracao_automatica?->toDateString();
+
+        if ($ultima !== null && $ultima >= $hoje) {
+            return null;
+        }
+
+        $dias = $this->diasPendentes($ultima, $hoje);
+        $resumo = $this->executarParaDias($dias, $hoje);
+
+        $configuracao->update(['ultima_geracao_automatica' => $hoje]);
+
+        return $resumo;
+    }
+
+    /**
+     * Processa em uma interação até $tamanhoLote cobranças já solicitadas (PDF/e-mail)
+     * e já solicita até $tamanhoLote novas emissões ao banco. Null quando não há nada pronto.
+     *
+     * @return array{emitidas: int, enviadas: int, aguardando: int, falhas: int}|null
+     */
+    public function processarLote(int $tamanhoLote = self::TAMANHO_LOTE): ?array
+    {
+        $tamanhoLote = max(1, $tamanhoLote);
+
+        FilaEmissao::query()
+            ->whereNull('processado_em')
+            ->whereNotNull('reservado_em')
+            ->where('reservado_em', '<=', now()->subMinutes(2))
+            ->update(['reservado_em' => null]);
+
+        $this->reabrirAguardandoBoleto();
+
+        $totais = ['emitidas' => 0, 'enviadas' => 0, 'aguardando' => 0, 'falhas' => 0];
+        $visitados = [];
+        $inicioExecucao = microtime(true);
+
+        foreach ([true, false] as $jaSolicitada) {
+            for ($indice = 0; $indice < $tamanhoLote; $indice++) {
+                if ($visitados !== [] && (microtime(true) - $inicioExecucao) >= self::TEMPO_MAXIMO_LOTE_SEGUNDOS) {
+                    return $totais;
+                }
+
+                $item = $this->reservarProxima($jaSolicitada, $visitados);
+
+                if ($item === null) {
+                    break;
+                }
+
+                $visitados[] = $item->id;
+                $this->processarItemDaFila($item, $totais);
+            }
+        }
+
+        return $visitados === [] ? null : $totais;
+    }
+
+    /**
+     * @return array{emitidas: int, enviadas: int, aguardando: int, falhas: int}|null
+     */
+    public function processarProxima(): ?array
+    {
+        return $this->processarLote();
+    }
+
+    /**
+     * @param  list<string>  $dias
+     * @return array{enfileiradas: int, falhas: int}
+     */
+    private function executarParaDias(array $dias, string $hoje): array
+    {
+        $resumo = ['enfileiradas' => 0, 'falhas' => 0];
         $vistos = [];
-        $quando = $this->proximoHorarioDaFila();
+        $agora = now();
+        $assinaturas = $this->assinaturas->listarAtivas();
 
-        foreach ($this->assinaturas->listarAtivas() as $assinatura) {
-            $lancamento = $this->lancamentoDoDia($assinatura, $hoje, $resumo);
+        foreach ($assinaturas as $assinatura) {
+            if ($assinatura->dia_geracao === null) {
+                $resumo['falhas']++;
 
-            if ($lancamento === null || isset($vistos[$lancamento->id])) {
                 continue;
             }
 
-            $vistos[$lancamento->id] = true;
-            $quando = $this->enfileirar($lancamento, $quando, $resumo);
+            foreach ($dias as $dia) {
+                $lancamento = $this->lancamentoDoDia(
+                    $assinatura,
+                    $dia,
+                    $dia < $hoje ? $hoje : null,
+                );
+
+                if ($lancamento === null || isset($vistos[$lancamento->id])) {
+                    continue;
+                }
+
+                $vistos[$lancamento->id] = true;
+                $this->enfileirar($lancamento, $agora, $resumo);
+            }
         }
 
         foreach ([$this->lancamentos->pendentesDeEmail(), $this->lancamentos->avulsosEmAberto(), $this->lancamentos->assinaturasComFalhaDeEmissao()] as $pendencias) {
@@ -71,7 +172,7 @@ class EmissorDeCobrancas
                 }
 
                 $vistos[$lancamento->id] = true;
-                $quando = $this->enfileirar($lancamento, $quando, $resumo);
+                $this->enfileirar($lancamento, $agora, $resumo);
             }
         }
 
@@ -79,32 +180,48 @@ class EmissorDeCobrancas
     }
 
     /**
-     * Envia a próxima cobrança cujo horário já chegou. Null quando a fila não tem nada pronto.
-     *
-     * @return array{emitidas: int, enviadas: int, aguardando: int, falhas: int}|null
+     * @return list<string>
      */
-    public function processarProxima(): ?array
+    private function diasPendentes(?string $ultima, string $hoje): array
     {
-        FilaEmissao::query()
-            ->whereNull('processado_em')
-            ->whereNotNull('reservado_em')
-            ->where('reservado_em', '<=', now()->subMinutes(2))
-            ->update(['reservado_em' => null]);
-
-        $this->reabrirAguardandoBoleto();
-
-        $item = $this->reservarProxima();
-
-        if ($item === null) {
-            return null;
+        if ($ultima === null) {
+            return [$hoje];
         }
 
-        $resumo = ['emitidas' => 0, 'enviadas' => 0, 'aguardando' => 0, 'falhas' => 0, 'em_processamento' => false];
+        $atual = CarbonImmutable::parse($ultima)->addDay()->startOfDay();
+        $fim = CarbonImmutable::parse($hoje)->startOfDay();
+        $minimo = $fim->subDays(self::DIAS_RECUPERACAO_AUTOMATICA);
+
+        if ($atual->lt($minimo)) {
+            $atual = $minimo;
+        }
+
+        $dias = [];
+
+        while ($atual->lte($fim)) {
+            $dias[] = $atual->toDateString();
+            $atual = $atual->addDay();
+        }
+
+        return $dias === [] ? [$hoje] : $dias;
+    }
+
+    /**
+     * @param  array{emitidas: int, enviadas: int, aguardando: int, falhas: int}  $totais
+     */
+    private function processarItemDaFila(FilaEmissao $item, array &$totais): void
+    {
+        $resumo = ['emitidas' => 0, 'enviadas' => 0, 'aguardando' => 0, 'falhas' => 0];
         $lancamento = $item->lancamento;
 
         if ($lancamento !== null) {
             $this->processar($lancamento, $resumo);
         }
+
+        $totais['emitidas'] += $resumo['emitidas'];
+        $totais['enviadas'] += $resumo['enviadas'];
+        $totais['aguardando'] += $resumo['aguardando'];
+        $totais['falhas'] += $resumo['falhas'];
 
         if ($resumo['aguardando'] > 0) {
             if ($lancamento !== null && $item->created_at !== null && $item->created_at->lte(now()->subHours(6))) {
@@ -115,20 +232,16 @@ class EmissorDeCobrancas
                     'processado_em' => now(),
                 ]);
 
-                return $resumo;
+                return;
             }
-
-            $esperarCincoMinutos = $resumo['em_processamento'] && $this->aindaHaEmissaoNova($item);
 
             $item->update([
                 'reservado_em' => null,
                 'prioridade' => false,
-                'disponivel_em' => $esperarCincoMinutos
-                    ? now()->addMinutes(self::ESPERA_PROCESSAMENTO_MINUTOS)
-                    : now()->addMinute(),
+                'disponivel_em' => now()->addMinute(),
             ]);
 
-            return $resumo;
+            return;
         }
 
         $item->update([
@@ -136,23 +249,21 @@ class EmissorDeCobrancas
             'prioridade' => false,
             'processado_em' => now(),
         ]);
-
-        return $resumo;
     }
 
     /**
      * @param  array{enfileiradas: int, falhas: int}  $resumo
      */
-    private function enfileirar(Lancamento $lancamento, Carbon $quando, array &$resumo): Carbon
+    private function enfileirar(Lancamento $lancamento, Carbon $quando, array &$resumo): void
     {
         if ($lancamento->situacao !== SituacaoLancamento::Aberto || $lancamento->email_enviado_em !== null) {
-            return $quando;
+            return;
         }
 
         $existente = FilaEmissao::query()->where('lancamento_id', $lancamento->id)->first();
 
         if ($existente !== null && $existente->processado_em === null) {
-            return $quando;
+            return;
         }
 
         FilaEmissao::query()->updateOrCreate(
@@ -166,23 +277,6 @@ class EmissorDeCobrancas
         );
 
         $resumo['enfileiradas']++;
-
-        return $quando->copy()->addMinute();
-    }
-
-    private function proximoHorarioDaFila(): Carbon
-    {
-        $ultimo = FilaEmissao::query()
-            ->whereNull('processado_em')
-            ->max('disponivel_em');
-
-        if (! is_string($ultimo) && ! $ultimo instanceof Carbon) {
-            return now();
-        }
-
-        $horario = Carbon::parse($ultimo)->addMinute();
-
-        return $horario->greaterThan(now()) ? $horario : now();
     }
 
     /**
@@ -214,10 +308,13 @@ class EmissorDeCobrancas
         }
     }
 
-    private function reservarProxima(): ?FilaEmissao
+    /**
+     * @param  list<int>  $ignorarIds
+     */
+    private function reservarProxima(bool $jaSolicitada, array $ignorarIds): ?FilaEmissao
     {
-        return DB::transaction(function (): ?FilaEmissao {
-            $escolhido = $this->escolherProxima();
+        return DB::transaction(function () use ($jaSolicitada, $ignorarIds): ?FilaEmissao {
+            $escolhido = $this->escolherProxima($jaSolicitada, $ignorarIds);
 
             if ($escolhido === null) {
                 return null;
@@ -236,46 +333,32 @@ class EmissorDeCobrancas
     }
 
     /**
-     * Boleto que o banco já avisou como pronto fura a fila. Enquanto houver emissão nova,
-     * um boleto em processamento só é consultado a cada cinco minutos.
+     * Boleto que o banco já avisou como pronto fura a fila das cobranças já solicitadas.
+     *
+     * @param  list<int>  $ignorarIds
      */
-    private function escolherProxima(): ?FilaEmissao
+    private function escolherProxima(bool $jaSolicitada, array $ignorarIds): ?FilaEmissao
     {
         $devidas = FilaEmissao::query()
             ->whereNull('processado_em')
             ->whereNull('reservado_em')
             ->where('disponivel_em', '<=', now())
+            ->whereHas('lancamento', fn ($consulta) => $jaSolicitada
+                ? $consulta->whereNotNull('codigo_solicitacao')
+                : $consulta->whereNull('codigo_solicitacao'));
+
+        if ($ignorarIds !== []) {
+            $devidas->whereKeyNot($ignorarIds);
+        }
+
+        if ($jaSolicitada) {
+            $devidas->orderByDesc('prioridade');
+        }
+
+        return $devidas
             ->orderBy('disponivel_em')
-            ->orderBy('id');
-
-        $pronta = (clone $devidas)->where('prioridade', true)->first();
-
-        if ($pronta !== null) {
-            return $pronta;
-        }
-
-        $nova = (clone $devidas)
-            ->whereHas('lancamento', fn ($consulta) => $consulta->whereNull('codigo_solicitacao'))
+            ->orderBy('id')
             ->first();
-
-        $acompanhamento = (clone $devidas)
-            ->whereHas('lancamento', fn ($consulta) => $consulta->whereNotNull('codigo_solicitacao'))
-            ->first();
-
-        if ($nova !== null && $acompanhamento !== null && now()->minute % self::ESPERA_PROCESSAMENTO_MINUTOS === 0) {
-            return $acompanhamento;
-        }
-
-        return $nova ?? $acompanhamento;
-    }
-
-    private function aindaHaEmissaoNova(FilaEmissao $atual): bool
-    {
-        return FilaEmissao::query()
-            ->whereNull('processado_em')
-            ->whereKeyNot($atual->id)
-            ->whereHas('lancamento', fn ($consulta) => $consulta->whereNull('codigo_solicitacao'))
-            ->exists();
     }
 
     /**
@@ -296,24 +379,15 @@ class EmissorDeCobrancas
         return $resumo;
     }
 
-    /**
-     * @param  array{enfileiradas: int, falhas: int}  $resumo
-     */
-    private function lancamentoDoDia(Assinatura $assinatura, string $hoje, array &$resumo): ?Lancamento
+    private function lancamentoDoDia(Assinatura $assinatura, string $dia, ?string $vencimentoMinimo = null): ?Lancamento
     {
-        if ($assinatura->dia_geracao === null) {
-            $resumo['falhas']++;
-
-            return null;
-        }
-
         $periodo = $this->planejador->periodoDoDia(
             $assinatura->periodicidade,
             $assinatura->data_inicio->toDateString(),
             $assinatura->data_fim?->toDateString(),
             $assinatura->dia_vencimento,
             $assinatura->dia_geracao,
-            $hoje,
+            $dia,
         );
 
         if ($periodo === null) {
@@ -324,6 +398,10 @@ class EmissorDeCobrancas
 
         if ($existente !== null) {
             return $existente;
+        }
+
+        if ($vencimentoMinimo !== null && $periodo['vencimento'] < $vencimentoMinimo) {
+            return null;
         }
 
         return $this->lancamentos->criar(
@@ -356,7 +434,6 @@ class EmissorDeCobrancas
             if ($lancamento->codigo_solicitacao !== null) {
                 $this->lancamentos->registrarFalha($lancamento, null);
                 $resumo['aguardando']++;
-                $resumo['em_processamento'] = true;
 
                 return;
             }
@@ -408,7 +485,6 @@ class EmissorDeCobrancas
         if ($situacao === 'EM_PROCESSAMENTO') {
             $this->lancamentos->registrarFalha($lancamento, null);
             $resumo['aguardando']++;
-            $resumo['em_processamento'] = true;
 
             return;
         }
