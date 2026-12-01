@@ -45,6 +45,47 @@ class GeracaoDeCobrancasController extends PainelController
             ->with('success', $this->mensagem($resumo));
     }
 
+    public function processarFila(): RedirectResponse
+    {
+        $this->checkPermissionOrFail('cliente_editar');
+
+        try {
+            $resumo = app(EmissorDeCobrancas::class)->processarJanela(EmissorDeCobrancas::TAMANHO_LOTE, 25);
+        } catch (Throwable $excecao) {
+            $inter = $this->excecaoInter($excecao);
+
+            if ($inter === null) {
+                report($excecao);
+
+                return redirect()
+                    ->route('painel.dashboard')
+                    ->withErrors(['error' => 'Não foi possível processar a fila de cobranças.']);
+            }
+
+            return redirect()
+                ->route('painel.dashboard')
+                ->withErrors(['error' => $inter->getMessage()]);
+        }
+
+        if ($resumo === null) {
+            return redirect()
+                ->route('painel.dashboard')
+                ->with('success', 'A fila de emissão está vazia.');
+        }
+
+        $texto = sprintf(
+            'Fila processada — Emitidas: %d, E-mails enviados: %d, Aguardando PDF: %d, Falhas: %d.',
+            $resumo['emitidas'],
+            $resumo['enviadas'],
+            $resumo['aguardando'],
+            $resumo['falhas'],
+        );
+
+        return redirect()
+            ->route('painel.dashboard')
+            ->with('success', $texto);
+    }
+
     /**
      * @param  array{enfileiradas: int, falhas: int}  $resumo
      */

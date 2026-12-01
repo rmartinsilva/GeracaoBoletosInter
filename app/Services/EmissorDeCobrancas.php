@@ -39,6 +39,14 @@ class EmissorDeCobrancas
 
     private const TEMPO_MAXIMO_LOTE_SEGUNDOS = 50;
 
+    private const TEMPO_MAXIMO_JANELA_SEGUNDOS = 45;
+
+    private const PAUSA_ENTRE_ONDAS_SEGUNDOS = 3;
+
+    private const PAUSA_EMISSAO_IMEDIATA_SEGUNDOS = 2;
+
+    private const TENTATIVAS_PDF_IMEDIATO = 2;
+
     public function __construct(
         private AssinaturaRepositoryInterface $assinaturas,
         private LancamentoRepositoryInterface $lancamentos,
@@ -121,6 +129,45 @@ class EmissorDeCobrancas
         }
 
         return $visitados === [] ? null : $totais;
+    }
+
+    /**
+     * Processa ondas sucessivas de lotes de $tamanhoLote dentro da janela de tempo do cron,
+     * aguardando alguns segundos entre ondas para já baixar os PDFs recém-gerados e enviar os e-mails.
+     *
+     * @return array{emitidas: int, enviadas: int, aguardando: int, falhas: int}|null
+     */
+    public function processarJanela(
+        int $tamanhoLote = self::TAMANHO_LOTE,
+        int $segundosMaximos = self::TEMPO_MAXIMO_JANELA_SEGUNDOS,
+    ): ?array {
+        $inicio = microtime(true);
+        $acumulado = ['emitidas' => 0, 'enviadas' => 0, 'aguardando' => 0, 'falhas' => 0];
+        $executouAlgumaOnda = false;
+
+        while (true) {
+            $resumo = $this->processarLote($tamanhoLote);
+
+            if ($resumo !== null) {
+                $executouAlgumaOnda = true;
+                $acumulado['emitidas'] += $resumo['emitidas'];
+                $acumulado['enviadas'] += $resumo['enviadas'];
+                $acumulado['falhas'] += $resumo['falhas'];
+                $acumulado['aguardando'] = $this->contarAguardandoNaFila();
+            }
+
+            if ((microtime(true) - $inicio) >= $segundosMaximos) {
+                break;
+            }
+
+            if (! $this->haTrabalhoParaProximaOnda()) {
+                break;
+            }
+
+            $this->pausar(self::PAUSA_ENTRE_ONDAS_SEGUNDOS);
+        }
+
+        return $executouAlgumaOnda ? $acumulado : null;
     }
 
     /**
@@ -238,7 +285,9 @@ class EmissorDeCobrancas
             $item->update([
                 'reservado_em' => null,
                 'prioridade' => false,
-                'disponivel_em' => now()->addMinute(),
+                'disponivel_em' => $resumo['emitidas'] > 0
+                    ? now()->addSeconds(self::PAUSA_ENTRE_ONDAS_SEGUNDOS)
+                    : now()->addMinute(),
             ]);
 
             return;
@@ -361,8 +410,43 @@ class EmissorDeCobrancas
             ->first();
     }
 
+    private function haTrabalhoParaProximaOnda(): bool
+    {
+        return FilaEmissao::query()
+            ->whereNull('processado_em')
+            ->whereNull('reservado_em')
+            ->where('disponivel_em', '<=', now()->addSeconds(self::PAUSA_ENTRE_ONDAS_SEGUNDOS))
+            ->exists();
+    }
+
+    private function contarAguardandoNaFila(): int
+    {
+        return FilaEmissao::query()
+            ->whereNull('processado_em')
+            ->whereHas('lancamento', fn ($consulta) => $consulta->whereNotNull('codigo_solicitacao'))
+            ->count();
+    }
+
+    private function pausar(int $segundos): void
+    {
+        if ($segundos <= 0) {
+            return;
+        }
+
+        if (app()->runningUnitTests()) {
+            if (Carbon::hasTestNow()) {
+                Carbon::setTestNow(now()->addSeconds($segundos));
+            }
+
+            return;
+        }
+
+        sleep($segundos);
+    }
+
     /**
-     * Emite uma cobrança avulsa na hora. O cron das 08:00 retoma o que ficar sem e-mail.
+     * Emite uma cobrança na hora (avulsa ou lançamento antecipado). Se o banco pedir alguns
+     * segundos para gerar o PDF, faz novas consultas rápidas; se continuar em processamento, entra na fila.
      *
      * @return array{emitidas: int, enviadas: int, aguardando: int, falhas: int}
      */
@@ -371,9 +455,35 @@ class EmissorDeCobrancas
         $resumo = ['emitidas' => 0, 'enviadas' => 0, 'aguardando' => 0, 'falhas' => 0];
         $this->processar($lancamento, $resumo);
 
+        for (
+            $tentativa = 0;
+            $tentativa < self::TENTATIVAS_PDF_IMEDIATO && $resumo['aguardando'] > 0 && $lancamento->codigo_solicitacao !== null;
+            $tentativa++
+        ) {
+            if (! app()->runningUnitTests()) {
+                sleep(self::PAUSA_EMISSAO_IMEDIATA_SEGUNDOS);
+            }
+
+            $resumo['aguardando'] = 0;
+            $this->processar($lancamento->refresh(), $resumo);
+        }
+
         if ($resumo['aguardando'] > 0) {
             $ignorado = ['enfileiradas' => 0, 'falhas' => 0];
-            $this->enfileirar($lancamento->refresh(), now()->addMinute(), $ignorado);
+            $this->enfileirar($lancamento->refresh(), now(), $ignorado);
+
+            return $resumo;
+        }
+
+        if ($resumo['enviadas'] > 0) {
+            FilaEmissao::query()
+                ->where('lancamento_id', $lancamento->id)
+                ->whereNull('processado_em')
+                ->update([
+                    'reservado_em' => null,
+                    'prioridade' => false,
+                    'processado_em' => now(),
+                ]);
         }
 
         return $resumo;

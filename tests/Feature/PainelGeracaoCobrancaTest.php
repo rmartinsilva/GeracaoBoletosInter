@@ -6,12 +6,14 @@ use App\Mail\CobrancaEmitida;
 use App\Models\Acesso;
 use App\Models\Assinatura;
 use App\Models\Cliente;
+use App\Models\FilaEmissao;
 use App\Models\Grupo;
 use App\Models\Lancamento;
 use App\Models\Usuario;
 use App\Services\Inter\ConfiguracaoInter;
 use Database\Seeders\PermissoesSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
@@ -180,6 +182,143 @@ class PainelGeracaoCobrancaTest extends TestCase
 
         $this->assertNull(Lancamento::query()->sole()->codigo_solicitacao);
         Http::assertNothingSent();
+    }
+
+    public function test_gerar_proximo_lancamento_solicita_boleto_no_banco_e_envia_email(): void
+    {
+        $this->travelTo('2026-12-01 14:00:00');
+        $cliente = Cliente::factory()->comPagador()->create(['email' => 'ferias@cliente.com.br']);
+        $assinatura = Assinatura::factory()->create([
+            'cliente_id' => $cliente->id,
+            'descricao' => 'Mensalidade Janeiro',
+            'valor' => 320,
+            'dia_vencimento' => 10,
+            'dia_geracao' => 5,
+            'data_inicio' => '2026-01-10',
+        ]);
+        Lancamento::factory()->create([
+            'assinatura_id' => $assinatura->id,
+            'competencia' => '2026-12-01',
+            'vencimento' => '2026-12-10',
+            'valor' => 320,
+        ]);
+        $this->fingirBoletoPronto();
+
+        $this->comoAdmin()
+            ->post(route('lancamentos.store', [$cliente->id, $assinatura->id]))
+            ->assertRedirect(route('assinaturas.show', [$cliente->id, $assinatura->id]))
+            ->assertSessionHas('success', 'Lançamento de 01/2027 gerado, boleto emitido e enviado por e-mail.');
+
+        $janeiro = Lancamento::query()->whereDate('competencia', '2027-01-01')->sole();
+        $this->assertSame('2027-01-10', $janeiro->vencimento->toDateString());
+        $this->assertSame(self::CODIGO, $janeiro->codigo_solicitacao);
+        $this->assertNotNull($janeiro->email_enviado_em);
+        Mail::assertSent(CobrancaEmitida::class, fn (CobrancaEmitida $mail): bool => $mail->hasTo('ferias@cliente.com.br'));
+        $this->assertSame(1, $this->postsDeEmissao());
+    }
+
+    public function test_emitir_boleto_de_lancamento_ja_gerado_aguarda_processamento_curto_e_envia_email(): void
+    {
+        $this->travelTo('2026-12-01 14:00:00');
+        $cliente = Cliente::factory()->comPagador()->create(['email' => 'financeiro@cliente.com.br']);
+        $assinatura = Assinatura::factory()->create([
+            'cliente_id' => $cliente->id,
+            'descricao' => 'Mensalidade Janeiro',
+            'valor' => 450,
+            'dia_vencimento' => 15,
+            'dia_geracao' => 5,
+            'data_inicio' => '2026-01-15',
+        ]);
+        $janeiro = Lancamento::factory()->create([
+            'assinatura_id' => $assinatura->id,
+            'competencia' => '2027-01-01',
+            'vencimento' => '2027-01-15',
+            'valor' => 450,
+        ]);
+
+        $consultas = 0;
+        Http::fake(function (Request $request) use (&$consultas) {
+            if (str_ends_with($request->url(), '/oauth/v2/token')) {
+                return Http::response(['access_token' => 'token-teste', 'expires_in' => 3600]);
+            }
+
+            if ($request->method() === 'POST' && str_ends_with($request->url(), '/cobranca/v3/cobrancas')) {
+                return Http::response(['codigoSolicitacao' => self::CODIGO]);
+            }
+
+            if (str_ends_with($request->url(), '/pdf')) {
+                return Http::response(['pdf' => base64_encode('%PDF-1.4')]);
+            }
+
+            $consultas++;
+
+            if ($consultas === 1) {
+                return Http::response(['cobranca' => ['situacao' => 'EM_PROCESSAMENTO']]);
+            }
+
+            return Http::response([
+                'cobranca' => ['situacao' => 'A_RECEBER'],
+                'boleto' => ['linhaDigitavel' => '34191', 'nossoNumero' => '17'],
+                'pix' => ['pixCopiaECola' => '000201'],
+            ]);
+        });
+
+        $this->comoAdmin()
+            ->post(route('lancamentos.emitir', [$cliente->id, $assinatura->id, $janeiro->id]))
+            ->assertRedirect(route('assinaturas.show', [$cliente->id, $assinatura->id]))
+            ->assertSessionHas('success', 'Boleto emitido e enviado por e-mail.');
+
+        $janeiro->refresh();
+        $this->assertSame(self::CODIGO, $janeiro->codigo_solicitacao);
+        $this->assertNotNull($janeiro->email_enviado_em);
+        Mail::assertSent(CobrancaEmitida::class, fn (CobrancaEmitida $mail): bool => $mail->hasTo('financeiro@cliente.com.br'));
+        $this->assertSame(1, $this->postsDeEmissao());
+    }
+
+    public function test_emitir_boleto_rejeita_lancamento_com_vencimento_passado(): void
+    {
+        $this->travelTo('2026-12-10 14:00:00');
+        $cliente = Cliente::factory()->comPagador()->create();
+        $assinatura = Assinatura::factory()->create(['cliente_id' => $cliente->id]);
+        $vencido = Lancamento::factory()->create([
+            'assinatura_id' => $assinatura->id,
+            'competencia' => '2026-11-01',
+            'vencimento' => '2026-11-10',
+        ]);
+
+        $this->comoAdmin()
+            ->post(route('lancamentos.emitir', [$cliente->id, $assinatura->id, $vencido->id]))
+            ->assertRedirect(route('assinaturas.show', [$cliente->id, $assinatura->id]))
+            ->assertSessionHasErrors(['error' => 'Ajuste o vencimento para hoje ou uma data futura antes de emitir o boleto.']);
+
+        Http::assertNothingSent();
+    }
+
+    public function test_processar_fila_pelo_painel_despacha_as_cobrancas_pendentes(): void
+    {
+        $this->travelTo('2031-06-05 15:00:00');
+        $cliente = Cliente::factory()->comPagador()->create();
+        $assinatura = Assinatura::factory()->create(['cliente_id' => $cliente->id]);
+        $lancamento = Lancamento::factory()->create([
+            'assinatura_id' => $assinatura->id,
+            'competencia' => '2031-06-01',
+            'vencimento' => '2031-06-10',
+            'valor' => 150,
+        ]);
+        FilaEmissao::query()->create([
+            'lancamento_id' => $lancamento->id,
+            'disponivel_em' => now(),
+            'prioridade' => false,
+        ]);
+        $this->fingirBoletoPronto();
+
+        $this->comoAdmin()
+            ->post(route('cobrancas.processar-fila'))
+            ->assertRedirect(route('painel.dashboard'))
+            ->assertSessionHas('success', 'Fila processada — Emitidas: 1, E-mails enviados: 1, Aguardando PDF: 0, Falhas: 0.');
+
+        $this->assertNotNull($lancamento->fresh()->email_enviado_em);
+        Mail::assertSentCount(1);
     }
 
     private function fingirBoletoPronto(): void

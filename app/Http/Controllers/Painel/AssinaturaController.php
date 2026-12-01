@@ -14,6 +14,7 @@ use App\Http\Requests\Painel\StoreAssinaturaRequest;
 use App\Http\Requests\Painel\UpdateAssinaturaRequest;
 use App\Services\AssinaturaService;
 use App\Services\ClienteService;
+use App\Services\Inter\ExcecaoInter;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\View\View;
@@ -222,7 +223,7 @@ class AssinaturaController extends PainelController
     }
 
     /**
-     * Gera o lançamento do próximo período.
+     * Gera o lançamento do próximo período e já solicita a emissão do boleto quando elegível.
      */
     public function gerarProximo(int $cliente, int $assinatura): RedirectResponse
     {
@@ -234,10 +235,12 @@ class AssinaturaController extends PainelController
 
         try {
             $lancamento = $this->assinaturaService->gerarProximo($assinatura);
+            $competencia = $lancamento->competencia->format('m/Y');
+            $resumo = $this->assinaturaService->emitirProximoGerado($lancamento);
 
             return redirect()
                 ->route('assinaturas.show', [$cliente, $assinatura])
-                ->with('success', 'Lançamento de '.$lancamento->competencia->format('m/Y').' gerado.');
+                ->with('success', $this->mensagemGeracaoProximo($competencia, $resumo));
         } catch (RegraNegocioException $e) {
             return redirect()
                 ->route('assinaturas.show', [$cliente, $assinatura])
@@ -248,6 +251,46 @@ class AssinaturaController extends PainelController
             return redirect()
                 ->route('assinaturas.show', [$cliente, $assinatura])
                 ->withErrors(['error' => 'Erro ao gerar lançamento: '.$e->getMessage()]);
+        }
+    }
+
+    /**
+     * Solicita o boleto ao Banco Inter (ou conclui o envio do e-mail) para um lançamento em aberto.
+     */
+    public function emitirLancamento(int $cliente, int $assinatura, int $lancamento): RedirectResponse
+    {
+        $this->checkPermissionOrFail('cliente_editar');
+
+        if (! $this->assinaturaDoCliente($cliente, $assinatura)) {
+            return $this->assinaturaAusente($cliente);
+        }
+
+        try {
+            $resumo = $this->assinaturaService->emitirLancamento($assinatura, $lancamento);
+
+            if ($resumo['falhas'] > 0) {
+                return redirect()
+                    ->route('assinaturas.show', [$cliente, $assinatura])
+                    ->withErrors(['error' => 'Não foi possível emitir o boleto. Confira o motivo na lista.']);
+            }
+
+            $mensagem = $resumo['enviadas'] > 0
+                ? 'Boleto emitido e enviado por e-mail.'
+                : 'Boleto solicitado ao Banco Inter. O e-mail será enviado assim que o PDF ficar pronto.';
+
+            return redirect()
+                ->route('assinaturas.show', [$cliente, $assinatura])
+                ->with('success', $mensagem);
+        } catch (RegraNegocioException|ExcecaoInter $e) {
+            return redirect()
+                ->route('assinaturas.show', [$cliente, $assinatura])
+                ->withErrors(['error' => $e->getMessage()]);
+        } catch (\Exception $e) {
+            report($e);
+
+            return redirect()
+                ->route('assinaturas.show', [$cliente, $assinatura])
+                ->withErrors(['error' => 'Erro ao emitir boleto: '.$e->getMessage()]);
         }
     }
 
@@ -406,5 +449,25 @@ class AssinaturaController extends PainelController
         }
 
         return $texto;
+    }
+
+    /**
+     * @param  array{emitidas: int, enviadas: int, aguardando: int, falhas: int}|null  $resumo
+     */
+    private function mensagemGeracaoProximo(string $competencia, ?array $resumo): string
+    {
+        if ($resumo === null) {
+            return 'Lançamento de '.$competencia.' gerado.';
+        }
+
+        if ($resumo['enviadas'] > 0) {
+            return 'Lançamento de '.$competencia.' gerado, boleto emitido e enviado por e-mail.';
+        }
+
+        if ($resumo['aguardando'] > 0) {
+            return 'Lançamento de '.$competencia.' gerado e solicitado ao Banco Inter. O e-mail será enviado assim que o PDF ficar pronto.';
+        }
+
+        return 'Lançamento de '.$competencia.' gerado, mas a emissão falhou. Confira o motivo na lista.';
     }
 }

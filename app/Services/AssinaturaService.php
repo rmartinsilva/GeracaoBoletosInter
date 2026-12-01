@@ -13,6 +13,7 @@ use App\Models\Lancamento;
 use App\Repositories\Contracts\AssinaturaRepositoryInterface;
 use App\Repositories\Contracts\ClienteRepositoryInterface;
 use App\Repositories\Contracts\LancamentoRepositoryInterface;
+use App\Services\Inter\ExcecaoInter;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use stdClass;
@@ -170,6 +171,57 @@ class AssinaturaService
             (string) $assinatura->valor,
             $periodo['vencimento'],
         );
+    }
+
+    /**
+     * Tenta emitir imediatamente o lançamento recém-gerado quando o vencimento ainda não passou.
+     * Devolve null se o vencimento for anterior a hoje ou se o Banco Inter não estiver configurado no ambiente.
+     *
+     * @return array{emitidas: int, enviadas: int, aguardando: int, falhas: int}|null
+     */
+    public function emitirProximoGerado(Lancamento $lancamento): ?array
+    {
+        if ($lancamento->vencimento->toDateString() < $this->dataHora->agora()->toDateString()) {
+            return null;
+        }
+
+        try {
+            $emissor = app(EmissorDeCobrancas::class);
+        } catch (ExcecaoInter) {
+            return null;
+        }
+
+        return $emissor->emitirLancamento($lancamento);
+    }
+
+    /**
+     * Emite (ou conclui o envio do PDF/e-mail de) um lançamento específico em aberto da assinatura.
+     *
+     * @return array{emitidas: int, enviadas: int, aguardando: int, falhas: int}
+     */
+    public function emitirLancamento(int $assinaturaId, int $lancamentoId): array
+    {
+        $lancamento = $this->lancamentoAberto(
+            $assinaturaId,
+            $lancamentoId,
+            'Só é possível emitir boleto de um lançamento em aberto.',
+        );
+
+        $lancamento->loadMissing('assinatura.cliente');
+
+        if ($lancamento->assinatura?->cliente?->situacao !== SituacaoCliente::Ativo) {
+            throw new RegraNegocioException('Cliente inativo não recebe cobrança nova. Reative o cliente antes.');
+        }
+
+        if ($lancamento->email_enviado_em !== null) {
+            throw new RegraNegocioException('O boleto deste lançamento já foi enviado por e-mail.');
+        }
+
+        if ($lancamento->codigo_solicitacao === null && $lancamento->vencimento->toDateString() < $this->dataHora->agora()->toDateString()) {
+            throw new RegraNegocioException('Ajuste o vencimento para hoje ou uma data futura antes de emitir o boleto.');
+        }
+
+        return app(EmissorDeCobrancas::class)->emitirLancamento($lancamento);
     }
 
     /**

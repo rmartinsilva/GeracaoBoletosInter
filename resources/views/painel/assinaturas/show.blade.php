@@ -157,6 +157,14 @@
                             <td class="painel-table-td">
                                 @if ($lancamento->situacao === \App\Enums\SituacaoLancamento::Aberto && in_array('cliente_editar', $listaPermissoes))
                                     <div class="flex flex-col gap-3 py-1">
+                                        @if (! $lancamento->email_enviado_em)
+                                            <form action="{{ route('lancamentos.emitir', [$assinatura->cliente_id, $assinatura->id, $lancamento->id]) }}" method="POST" onsubmit="this.querySelector('button').disabled = true;">
+                                                @csrf
+                                                <button type="submit" class="painel-btn-secondary">
+                                                    {{ $lancamento->codigo_solicitacao ? 'Concluir e enviar boleto' : 'Emitir boleto' }}
+                                                </button>
+                                            </form>
+                                        @endif
                                         <form action="{{ route('lancamentos.pagamento', [$assinatura->cliente_id, $assinatura->id, $lancamento->id]) }}" method="POST" class="flex flex-wrap items-center gap-2">
                                             @csrf
                                             <input type="hidden" name="lancamento_id" value="{{ $lancamento->id }}">

@@ -2,9 +2,10 @@
 
 namespace App\Http\Controllers\Painel;
 
+use App\Models\FilaEmissao;
 use App\Models\Usuario;
-use Illuminate\Support\Facades\Auth;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
 
 class AutenticacaoController extends PainelController
 {
@@ -38,13 +39,13 @@ class AutenticacaoController extends PainelController
         }
 
         $relembrar = false;
-        if ($request->get('relembrarsenha') == "Sim") {
+        if ($request->get('relembrarsenha') == 'Sim') {
             $relembrar = true;
         }
 
         if (Auth::guard('painel')->attempt([
             'login' => $request->get('txtEmail'),
-            'password' => $request->get('txtSenha')
+            'password' => $request->get('txtSenha'),
         ], $relembrar)) {
             return redirect('/painel');
         } else {
@@ -62,7 +63,7 @@ class AutenticacaoController extends PainelController
         $listaPermissoes = [];
         $primeiroAcesso = false;
 
-        if (!$this->request->session()->has('permissoes')) {
+        if (! $this->request->session()->has('permissoes')) {
             $primeiroAcesso = true;
             $userLogado = Auth::guard('painel')->user();
             $permissoes = [];
@@ -83,7 +84,11 @@ class AutenticacaoController extends PainelController
             $usuario = $this->usuario;
         }
 
-        return view('painel.principal', compact(['usuario', 'listaPermissoes']));
+        $totalNaFila = in_array('cliente_editar', $listaPermissoes)
+            ? FilaEmissao::query()->whereNull('processado_em')->count()
+            : 0;
+
+        return view('painel.principal', compact(['usuario', 'listaPermissoes', 'totalNaFila']));
     }
 
     /**
@@ -91,8 +96,9 @@ class AutenticacaoController extends PainelController
      */
     public function logout()
     {
-        Auth::guard("painel")->logout();
+        Auth::guard('painel')->logout();
         $this->request->session()->flush();
+
         return redirect('/');
     }
 }

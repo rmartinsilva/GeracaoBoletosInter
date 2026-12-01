@@ -25,6 +25,7 @@ Route::middleware('web')->group(function () {
         Route::get('/', [Painel\AutenticacaoController::class, 'principal'])->name('painel.dashboard');
         Route::get('/cobrancas', [Painel\CobrancasController::class, 'index'])->name('cobrancas.index');
         Route::post('/cobrancas/gerar', [Painel\GeracaoDeCobrancasController::class, 'executar'])->name('cobrancas.gerar');
+        Route::post('/cobrancas/processar-fila', [Painel\GeracaoDeCobrancasController::class, 'processarFila'])->name('cobrancas.processar-fila');
 
         // Configurações do usuário (AJAX)
         Route::controller(Painel\ConfiguracaoController::class)->group(function () {
@@ -79,6 +80,7 @@ Route::middleware('web')->group(function () {
             Route::delete('/clientes/{cliente}/assinaturas/{assinatura}', 'destroy')->whereNumber('cliente')->whereNumber('assinatura')->name('assinaturas.destroy');
             Route::get('/clientes/{cliente}/assinaturas/{assinatura}', 'show')->whereNumber('cliente')->whereNumber('assinatura')->name('assinaturas.show');
             Route::post('/clientes/{cliente}/assinaturas/{assinatura}/lancamentos', 'gerarProximo')->whereNumber('cliente')->whereNumber('assinatura')->name('lancamentos.store');
+            Route::post('/clientes/{cliente}/assinaturas/{assinatura}/lancamentos/{lancamento}/emitir', 'emitirLancamento')->whereNumber('cliente')->whereNumber('assinatura')->whereNumber('lancamento')->name('lancamentos.emitir');
             Route::put('/clientes/{cliente}/assinaturas/{assinatura}/lancamentos/{lancamento}', 'atualizarLancamento')->whereNumber('cliente')->whereNumber('assinatura')->whereNumber('lancamento')->name('lancamentos.update');
             Route::post('/clientes/{cliente}/assinaturas/{assinatura}/lancamentos/{lancamento}/pagamento', 'registrarPagamento')->whereNumber('cliente')->whereNumber('assinatura')->whereNumber('lancamento')->name('lancamentos.pagamento');
             Route::post('/clientes/{cliente}/assinaturas/{assinatura}/lancamentos/{lancamento}/cancelar', 'cancelarLancamento')->whereNumber('cliente')->whereNumber('assinatura')->whereNumber('lancamento')->name('lancamentos.cancelar');

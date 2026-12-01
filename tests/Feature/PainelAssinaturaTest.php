@@ -24,6 +24,7 @@ class PainelAssinaturaTest extends TestCase
     {
         parent::setUp();
 
+        config(['inter.client_id' => null]);
         $this->seed(PermissoesSeeder::class);
     }
 
@@ -468,6 +469,7 @@ class PainelAssinaturaTest extends TestCase
             'atualizar' => ['PUT', '/painel/clientes/{cliente}/assinaturas/{assinatura}', 'cliente_editar'],
             'excluir' => ['DELETE', '/painel/clientes/{cliente}/assinaturas/{assinatura}', 'cliente_deletar'],
             'gerar lançamento' => ['POST', '/painel/clientes/{cliente}/assinaturas/{assinatura}/lancamentos', 'cliente_editar'],
+            'emitir boleto do lançamento' => ['POST', '/painel/clientes/{cliente}/assinaturas/{assinatura}/lancamentos/{lancamento}/emitir', 'cliente_editar'],
             'registrar pagamento' => ['POST', '/painel/clientes/{cliente}/assinaturas/{assinatura}/lancamentos/{lancamento}/pagamento', 'cliente_editar'],
         ];
     }

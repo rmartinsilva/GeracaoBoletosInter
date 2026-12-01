@@ -314,7 +314,7 @@ class GerarCobrancasTest extends TestCase
         $this->assertFalse($evento->filtersPass(app()));
 
         $fila = collect(app(Schedule::class)->events())
-            ->first(fn ($evento) => str_contains((string) $evento->command, 'cobrancas:processar-fila'));
+            ->first(fn ($evento) => str_contains((string) $evento->command, 'cobrancas:processar-fila --continuo'));
 
         $this->assertNotNull($fila);
         $this->assertSame('* * * * *', $fila->expression);
@@ -619,6 +619,68 @@ class GerarCobrancasTest extends TestCase
         $this->artisan('cobrancas:processar-fila')
             ->expectsOutputToContain('Fila vazia.')
             ->assertOk();
+    }
+
+    public function test_modo_continuo_processa_varias_ondas_de_cinco_e_envia_emails_na_mesma_execucao(): void
+    {
+        $this->travelTo('2031-06-05 11:03:00');
+        Cliente::factory()->comPagador()->count(12)->create()->each(function (Cliente $cliente): void {
+            Assinatura::factory()->create([
+                'cliente_id' => $cliente->id,
+                'dia_vencimento' => 10,
+                'dia_geracao' => 5,
+                'data_inicio' => '2031-01-10',
+                'valor' => 150,
+            ]);
+        });
+
+        $sequencia = 0;
+        $consultasPorCodigo = [];
+
+        Http::fake(function (Request $request) use (&$sequencia, &$consultasPorCodigo) {
+            if (str_ends_with($request->url(), '/oauth/v2/token')) {
+                return Http::response(['access_token' => 'token-teste', 'expires_in' => 3600]);
+            }
+
+            if ($request->method() === 'POST' && str_ends_with($request->url(), '/cobranca/v3/cobrancas')) {
+                $sequencia++;
+
+                return Http::response([
+                    'codigoSolicitacao' => sprintf('55555555-5555-5555-5555-5555555555%02d', $sequencia),
+                ]);
+            }
+
+            if (str_ends_with($request->url(), '/pdf')) {
+                return Http::response(['pdf' => base64_encode('%PDF-1.4')]);
+            }
+
+            $partes = explode('/', $request->url());
+            $codigo = end($partes);
+            $consultasPorCodigo[$codigo] = ($consultasPorCodigo[$codigo] ?? 0) + 1;
+
+            if ($consultasPorCodigo[$codigo] === 1) {
+                return Http::response([
+                    'cobranca' => ['situacao' => 'EM_PROCESSAMENTO'],
+                ]);
+            }
+
+            return Http::response([
+                'cobranca' => ['situacao' => 'A_RECEBER'],
+                'boleto' => ['linhaDigitavel' => '34191', 'nossoNumero' => '17'],
+                'pix' => ['pixCopiaECola' => '000201'],
+            ]);
+        });
+
+        $this->artisan('cobrancas:gerar --automatica')->assertOk();
+
+        $this->artisan('cobrancas:processar-fila --continuo')
+            ->expectsOutputToContain('Emitidas: 12')
+            ->expectsOutputToContain('E-mails enviados: 12')
+            ->expectsOutputToContain('Aguardando o boleto: 0')
+            ->assertOk();
+
+        $this->assertSame(12, $this->postsDeEmissao());
+        Mail::assertSentCount(12);
     }
 
     private function fingirBoletoPronto(): void

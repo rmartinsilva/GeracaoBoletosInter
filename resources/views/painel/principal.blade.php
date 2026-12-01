@@ -38,11 +38,22 @@
                 <div>
                     <h3 class="text-lg font-bold painel-text-primary">Cobranças do dia</h3>
                     <p class="painel-text-secondary mt-1">A rotina automática roda todo dia às 08:00 (ou na primeira verificação seguinte) e coloca as cobranças na fila, processadas em lotes de 5. Gere agora se o banco ficou indisponível ou se alguma cobrança ficou sem boleto.</p>
+                    @if (($totalNaFila ?? 0) > 0)
+                        <p class="text-sm font-medium painel-text-primary mt-2">Na fila agora: {{ $totalNaFila }} {{ $totalNaFila === 1 ? 'cobrança pendente' : 'cobranças pendentes' }}.</p>
+                    @endif
                 </div>
-                <form method="POST" action="{{ route('cobrancas.gerar') }}" onsubmit="if (!confirm('Colocar as cobranças do dia na fila? O banco processa em lotes de 5, e as que ficaram sem e-mail entram de novo.')) { return false; } this.querySelector('button').disabled = true;">
-                    @csrf
-                    <button type="submit" class="btn-primary inline-flex items-center justify-center whitespace-nowrap">Gerar cobranças agora</button>
-                </form>
+                <div class="flex flex-wrap items-center gap-3">
+                    @if (($totalNaFila ?? 0) > 0)
+                        <form method="POST" action="{{ route('cobrancas.processar-fila') }}" onsubmit="this.querySelector('button').disabled = true;">
+                            @csrf
+                            <button type="submit" class="painel-btn-secondary inline-flex items-center justify-center whitespace-nowrap">Processar fila agora</button>
+                        </form>
+                    @endif
+                    <form method="POST" action="{{ route('cobrancas.gerar') }}" onsubmit="if (!confirm('Colocar as cobranças do dia na fila? O banco processa em lotes de 5, e as que ficaram sem e-mail entram de novo.')) { return false; } this.querySelector('button').disabled = true;">
+                        @csrf
+                        <button type="submit" class="btn-primary inline-flex items-center justify-center whitespace-nowrap">Gerar cobranças agora</button>
+                    </form>
+                </div>
             </div>
         </div>
     @endif

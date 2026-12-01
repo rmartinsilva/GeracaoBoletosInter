@@ -9,7 +9,9 @@ use Throwable;
 
 class ProcessarFilaDeEmissoes extends Command
 {
-    protected $signature = 'cobrancas:processar-fila {--lote= : Quantidade máxima por etapa (PDFs e novas emissões)}';
+    protected $signature = 'cobrancas:processar-fila
+        {--lote= : Quantidade máxima por etapa (PDFs e novas emissões)}
+        {--continuo : Processa ondas sucessivas dentro da janela de execução do cron}';
 
     protected $description = 'Processa um lote da fila: conclui boletos emitidos e solicita novas cobranças ao Banco Inter';
 
@@ -21,7 +23,10 @@ class ProcessarFilaDeEmissoes extends Command
             : EmissorDeCobrancas::TAMANHO_LOTE;
 
         try {
-            $resumo = $this->laravel->make(EmissorDeCobrancas::class)->processarLote($tamanhoLote);
+            $emissor = $this->laravel->make(EmissorDeCobrancas::class);
+            $resumo = $this->option('continuo')
+                ? $emissor->processarJanela($tamanhoLote)
+                : $emissor->processarLote($tamanhoLote);
         } catch (Throwable $excecao) {
             $inter = $this->excecaoInter($excecao);
 

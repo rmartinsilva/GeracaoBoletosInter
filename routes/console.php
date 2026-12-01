@@ -15,7 +15,7 @@ Schedule::command('cobrancas:gerar --automatica')
     ->timezone('America/Sao_Paulo')
     ->when(fn (): bool => ConfiguracaoCobranca::precisaGerarHoje(app(DataHoraService::class)->agora()->toDateString()))
     ->withoutOverlapping();
-Schedule::command('cobrancas:processar-fila')
+Schedule::command('cobrancas:processar-fila --continuo')
     ->everyMinute()
     ->timezone('America/Sao_Paulo')
     ->withoutOverlapping();
