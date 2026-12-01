@@ -47,6 +47,8 @@ class EmissorDeCobrancas
 
     private const TENTATIVAS_PDF_IMEDIATO = 2;
 
+    private const ESPERA_ERRO_TEMPORARIO_MINUTOS = 5;
+
     public function __construct(
         private AssinaturaRepositoryInterface $assinaturas,
         private LancamentoRepositoryInterface $lancamentos,
@@ -258,7 +260,7 @@ class EmissorDeCobrancas
      */
     private function processarItemDaFila(FilaEmissao $item, array &$totais): void
     {
-        $resumo = ['emitidas' => 0, 'enviadas' => 0, 'aguardando' => 0, 'falhas' => 0];
+        $resumo = ['emitidas' => 0, 'enviadas' => 0, 'aguardando' => 0, 'falhas' => 0, 'erro_temporario' => null];
         $lancamento = $item->lancamento;
 
         if ($lancamento !== null) {
@@ -272,7 +274,10 @@ class EmissorDeCobrancas
 
         if ($resumo['aguardando'] > 0) {
             if ($lancamento !== null && $item->created_at !== null && $item->created_at->lte(now()->subHours(6))) {
-                $this->notificarFalha($lancamento, 'O boleto continuou em processamento no Banco Inter.');
+                $mensagem = is_string($resumo['erro_temporario'])
+                    ? $resumo['erro_temporario']
+                    : 'O boleto continuou em processamento no Banco Inter.';
+                $this->notificarFalha($lancamento, $mensagem);
                 $item->update([
                     'reservado_em' => null,
                     'prioridade' => false,
@@ -282,12 +287,16 @@ class EmissorDeCobrancas
                 return;
             }
 
+            $proximaTentativa = match (true) {
+                $resumo['erro_temporario'] !== null => now()->addMinutes(self::ESPERA_ERRO_TEMPORARIO_MINUTOS),
+                $resumo['emitidas'] > 0 => now()->addSeconds(self::PAUSA_ENTRE_ONDAS_SEGUNDOS),
+                default => now()->addMinute(),
+            };
+
             $item->update([
                 'reservado_em' => null,
                 'prioridade' => false,
-                'disponivel_em' => $resumo['emitidas'] > 0
-                    ? now()->addSeconds(self::PAUSA_ENTRE_ONDAS_SEGUNDOS)
-                    : now()->addMinute(),
+                'disponivel_em' => $proximaTentativa,
             ]);
 
             return;
@@ -315,15 +324,7 @@ class EmissorDeCobrancas
             return;
         }
 
-        FilaEmissao::query()->updateOrCreate(
-            ['lancamento_id' => $lancamento->id],
-            [
-                'disponivel_em' => $quando,
-                'prioridade' => false,
-                'reservado_em' => null,
-                'processado_em' => null,
-            ],
-        );
+        $this->salvarNaFila($lancamento, $quando);
 
         $resumo['enfileiradas']++;
     }
@@ -345,16 +346,20 @@ class EmissorDeCobrancas
                 continue;
             }
 
-            FilaEmissao::query()->updateOrCreate(
-                ['lancamento_id' => $lancamento->id],
-                [
-                    'disponivel_em' => now(),
-                    'prioridade' => false,
-                    'reservado_em' => null,
-                    'processado_em' => null,
-                ],
-            );
+            $this->salvarNaFila($lancamento, now());
         }
+    }
+
+    private function salvarNaFila(Lancamento $lancamento, Carbon $quando): void
+    {
+        $fila = FilaEmissao::query()->firstOrNew(['lancamento_id' => $lancamento->id]);
+        $fila->forceFill([
+            'disponivel_em' => $quando,
+            'prioridade' => false,
+            'reservado_em' => null,
+            'processado_em' => null,
+            'created_at' => now(),
+        ])->save();
     }
 
     /**
@@ -469,11 +474,18 @@ class EmissorDeCobrancas
         }
 
         if ($resumo['aguardando'] > 0) {
+            $quando = isset($resumo['erro_temporario'])
+                ? now()->addMinutes(self::ESPERA_ERRO_TEMPORARIO_MINUTOS)
+                : now();
             $ignorado = ['enfileiradas' => 0, 'falhas' => 0];
-            $this->enfileirar($lancamento->refresh(), now(), $ignorado);
+            $this->enfileirar($lancamento->refresh(), $quando, $ignorado);
+
+            unset($resumo['erro_temporario']);
 
             return $resumo;
         }
+
+        unset($resumo['erro_temporario']);
 
         if ($resumo['enviadas'] > 0) {
             FilaEmissao::query()
@@ -544,6 +556,14 @@ class EmissorDeCobrancas
             if ($lancamento->codigo_solicitacao !== null) {
                 $this->lancamentos->registrarFalha($lancamento, null);
                 $resumo['aguardando']++;
+
+                return;
+            }
+
+            if ($excecao->ehTemporaria()) {
+                $this->lancamentos->registrarFalha($lancamento, $excecao->getMessage());
+                $resumo['aguardando']++;
+                $resumo['erro_temporario'] = $excecao->getMessage();
 
                 return;
             }

@@ -35,4 +35,17 @@ class ExcecaoInter extends RuntimeException
 
         return new self($mensagem, anterior: $excecao);
     }
+
+    public function ehTemporaria(): bool
+    {
+        if ($this->statusHttp === 429 || $this->statusHttp >= 500) {
+            return true;
+        }
+
+        $anterior = $this->getPrevious();
+
+        return $this->statusHttp === 0
+            && $anterior instanceof ConnectionException
+            && ! str_contains($anterior->getMessage(), 'unknown ca');
+    }
 }

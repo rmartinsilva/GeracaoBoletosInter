@@ -683,6 +683,120 @@ class GerarCobrancasTest extends TestCase
         Mail::assertSentCount(12);
     }
 
+    public function test_erro_500_na_emissao_reagenda_na_fila_e_conclui_quando_o_banco_volta(): void
+    {
+        $this->travelTo('2031-06-05 11:03:00');
+        $cliente = Cliente::factory()->comPagador()->create(['email' => 'cliente@exemplo.com.br']);
+        Assinatura::factory()->create([
+            'cliente_id' => $cliente->id,
+            'dia_vencimento' => 10,
+            'dia_geracao' => 5,
+            'data_inicio' => '2031-01-10',
+            'valor' => 150,
+        ]);
+
+        $tentativasPost = 0;
+
+        Http::fake(function (Request $request) use (&$tentativasPost) {
+            if (str_ends_with($request->url(), '/oauth/v2/token')) {
+                return Http::response(['access_token' => 'token-teste', 'expires_in' => 3600]);
+            }
+
+            if ($request->method() === 'POST' && str_ends_with($request->url(), '/cobranca/v3/cobrancas')) {
+                $tentativasPost++;
+
+                if ($tentativasPost === 1) {
+                    return Http::response(['title' => 'Erro interno'], 500);
+                }
+
+                return Http::response(['codigoSolicitacao' => self::CODIGO]);
+            }
+
+            if (str_ends_with($request->url(), '/pdf')) {
+                return Http::response(['pdf' => base64_encode('%PDF-1.4')]);
+            }
+
+            return Http::response([
+                'cobranca' => ['situacao' => 'A_RECEBER'],
+                'boleto' => ['linhaDigitavel' => '34191', 'nossoNumero' => '17'],
+                'pix' => ['pixCopiaECola' => '000201'],
+            ]);
+        });
+
+        $this->artisan('cobrancas:gerar')->assertOk();
+
+        $this->artisan('cobrancas:processar-fila')
+            ->expectsOutputToContain('Aguardando o boleto: 1')
+            ->expectsOutputToContain('Falhas: 0')
+            ->assertOk();
+
+        $fila = FilaEmissao::query()->sole();
+        $this->assertNull($fila->processado_em);
+        $this->assertStringContainsString('500', (string) Lancamento::query()->sole()->erro_emissao);
+        Mail::assertNothingSent();
+
+        $this->travel(5)->minutes();
+
+        $this->artisan('cobrancas:processar-fila')
+            ->expectsOutputToContain('Emitidas: 1')
+            ->expectsOutputToContain('E-mails enviados: 1')
+            ->assertOk();
+
+        $lancamento = Lancamento::query()->sole();
+        $this->assertSame(self::CODIGO, $lancamento->codigo_solicitacao);
+        $this->assertNull($lancamento->erro_emissao);
+        $this->assertNotNull($lancamento->email_enviado_em);
+        $this->assertNotNull($fila->fresh()->processado_em);
+        Mail::assertSentCount(1);
+    }
+
+    public function test_reenfileirar_item_antigo_reseta_created_at_da_janela_de_seis_horas(): void
+    {
+        $this->travelTo('2031-06-05 18:00:00');
+        $cliente = Cliente::factory()->comPagador()->create();
+        $assinatura = Assinatura::factory()->create([
+            'cliente_id' => $cliente->id,
+            'dia_vencimento' => 10,
+            'dia_geracao' => 5,
+            'data_inicio' => '2031-01-10',
+        ]);
+        $lancamento = Lancamento::factory()->create([
+            'assinatura_id' => $assinatura->id,
+            'competencia' => '2031-06-01',
+            'vencimento' => '2031-06-10',
+            'codigo_solicitacao' => self::CODIGO,
+            'erro_emissao' => 'O boleto continuou em processamento no Banco Inter.',
+        ]);
+        $fila = new FilaEmissao;
+        $fila->forceFill([
+            'lancamento_id' => $lancamento->id,
+            'disponivel_em' => now()->subHours(7),
+            'processado_em' => now()->subHour(),
+            'created_at' => now()->subHours(7),
+        ])->save();
+
+        Http::fake([
+            self::BASE.'/oauth/v2/token' => Http::response(['access_token' => 'token-teste', 'expires_in' => 3600]),
+            self::BASE.'/cobranca/v3/cobrancas/'.self::CODIGO => Http::response([
+                'cobranca' => ['situacao' => 'EM_PROCESSAMENTO'],
+            ]),
+        ]);
+
+        $this->artisan('cobrancas:gerar')
+            ->expectsOutputToContain('Na fila: 1')
+            ->assertOk();
+
+        $this->artisan('cobrancas:processar-fila')
+            ->expectsOutputToContain('Aguardando o boleto: 1')
+            ->expectsOutputToContain('Falhas: 0')
+            ->assertOk();
+
+        $fila->refresh();
+        $this->assertNull($fila->processado_em);
+        $this->assertTrue($fila->created_at->greaterThan(now()->subMinute()));
+        $this->assertNull($lancamento->fresh()->erro_emissao);
+    }
+
     private function fingirBoletoPronto(): void
     {
         Http::fake([
