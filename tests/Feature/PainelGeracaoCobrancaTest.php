@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Enums\SituacaoLancamento;
 use App\Mail\CobrancaEmitida;
 use App\Models\Acesso;
 use App\Models\Assinatura;
@@ -319,6 +320,96 @@ class PainelGeracaoCobrancaTest extends TestCase
 
         $this->assertNotNull($lancamento->fresh()->email_enviado_em);
         Mail::assertSentCount(1);
+    }
+
+    public function test_registrar_pagamento_manual_baixa_o_boleto_no_banco_inter(): void
+    {
+        $this->travelTo('2026-12-01 15:00:00');
+        $cliente = Cliente::factory()->comPagador()->create();
+        $assinatura = Assinatura::factory()->create(['cliente_id' => $cliente->id]);
+        $lancamento = Lancamento::factory()->create([
+            'assinatura_id' => $assinatura->id,
+            'competencia' => '2026-11-01',
+            'vencimento' => '2026-11-10',
+            'codigo_solicitacao' => self::CODIGO,
+        ]);
+
+        Http::fake([
+            self::BASE.'/oauth/v2/token' => Http::response(['access_token' => 'token-teste', 'expires_in' => 3600]),
+            self::BASE.'/cobranca/v3/cobrancas/'.self::CODIGO.'/cancelar' => Http::response('', 202),
+        ]);
+
+        $this->comoAdmin()
+            ->post(route('lancamentos.pagamento', [$cliente->id, $assinatura->id, $lancamento->id]), [
+                'data_pagamento' => '2026-11-10',
+            ])
+            ->assertRedirect(route('assinaturas.show', [$cliente->id, $assinatura->id]))
+            ->assertSessionHas('success', 'Pagamento registrado e boleto baixado no Banco Inter.')
+            ->assertSessionHasNoErrors();
+
+        $this->assertSame(SituacaoLancamento::Pago, $lancamento->fresh()->situacao);
+
+        Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+            && str_ends_with($request->url(), '/cobranca/v3/cobrancas/'.self::CODIGO.'/cancelar')
+            && $request->data()['motivoCancelamento'] === 'Pago fora do boleto');
+    }
+
+    public function test_registrar_pagamento_mantem_baixa_local_e_avisa_quando_o_inter_falha_no_cancelamento(): void
+    {
+        $this->travelTo('2026-12-01 15:00:00');
+        $cliente = Cliente::factory()->comPagador()->create();
+        $assinatura = Assinatura::factory()->create(['cliente_id' => $cliente->id]);
+        $lancamento = Lancamento::factory()->create([
+            'assinatura_id' => $assinatura->id,
+            'competencia' => '2026-11-01',
+            'vencimento' => '2026-11-10',
+            'codigo_solicitacao' => self::CODIGO,
+        ]);
+
+        Http::fake([
+            self::BASE.'/oauth/v2/token' => Http::response(['access_token' => 'token-teste', 'expires_in' => 3600]),
+            self::BASE.'/cobranca/v3/cobrancas/'.self::CODIGO.'/cancelar' => Http::response(['title' => 'Erro interno'], 500),
+        ]);
+
+        $this->comoAdmin()
+            ->post(route('lancamentos.pagamento', [$cliente->id, $assinatura->id, $lancamento->id]), [
+                'data_pagamento' => '2026-11-10',
+            ])
+            ->assertRedirect(route('assinaturas.show', [$cliente->id, $assinatura->id]))
+            ->assertSessionHas('success', 'Pagamento registrado.')
+            ->assertSessionHasErrors('error');
+
+        $this->assertSame(SituacaoLancamento::Pago, $lancamento->fresh()->situacao);
+    }
+
+    public function test_cancelar_lancamento_com_boleto_cancela_tambem_no_banco_inter(): void
+    {
+        $this->travelTo('2026-12-01 15:00:00');
+        $cliente = Cliente::factory()->comPagador()->create();
+        $assinatura = Assinatura::factory()->create(['cliente_id' => $cliente->id]);
+        $lancamento = Lancamento::factory()->create([
+            'assinatura_id' => $assinatura->id,
+            'competencia' => '2026-12-01',
+            'vencimento' => '2026-12-10',
+            'codigo_solicitacao' => self::CODIGO,
+        ]);
+
+        Http::fake([
+            self::BASE.'/oauth/v2/token' => Http::response(['access_token' => 'token-teste', 'expires_in' => 3600]),
+            self::BASE.'/cobranca/v3/cobrancas/'.self::CODIGO.'/cancelar' => Http::response('', 202),
+        ]);
+
+        $this->comoAdmin()
+            ->post(route('lancamentos.cancelar', [$cliente->id, $assinatura->id, $lancamento->id]))
+            ->assertRedirect(route('assinaturas.show', [$cliente->id, $assinatura->id]))
+            ->assertSessionHas('success', 'Lançamento cancelado e boleto cancelado no Banco Inter.')
+            ->assertSessionHasNoErrors();
+
+        $this->assertSame(SituacaoLancamento::Cancelado, $lancamento->fresh()->situacao);
+
+        Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+            && str_ends_with($request->url(), '/cobranca/v3/cobrancas/'.self::CODIGO.'/cancelar')
+            && $request->data()['motivoCancelamento'] === 'Cancelado no painel');
     }
 
     private function fingirBoletoPronto(): void

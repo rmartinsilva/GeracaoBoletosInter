@@ -306,11 +306,21 @@ class AssinaturaController extends PainelController
         }
 
         try {
-            $this->assinaturaService->registrarPagamento($assinatura, $lancamento, $request->validated('data_pagamento'));
+            $resultado = $this->assinaturaService->registrarPagamento($assinatura, $lancamento, $request->validated('data_pagamento'));
 
-            return redirect()
+            $redirecionamento = redirect()
                 ->route('assinaturas.show', [$cliente, $assinatura])
-                ->with('success', 'Pagamento registrado.');
+                ->with('success', $resultado['baixa_inter']
+                    ? 'Pagamento registrado e boleto baixado no Banco Inter.'
+                    : 'Pagamento registrado.');
+
+            if ($resultado['aviso_inter'] !== null) {
+                $redirecionamento->withErrors([
+                    'error' => 'Não foi possível baixar o boleto no Banco Inter: '.$resultado['aviso_inter'],
+                ]);
+            }
+
+            return $redirecionamento;
         } catch (RegraNegocioException $e) {
             return redirect()
                 ->route('assinaturas.show', [$cliente, $assinatura])
@@ -336,11 +346,21 @@ class AssinaturaController extends PainelController
         }
 
         try {
-            $this->assinaturaService->cancelarLancamento($assinatura, $lancamento);
+            $resultado = $this->assinaturaService->cancelarLancamento($assinatura, $lancamento);
 
-            return redirect()
+            $redirecionamento = redirect()
                 ->route('assinaturas.show', [$cliente, $assinatura])
-                ->with('success', 'Lançamento cancelado.');
+                ->with('success', $resultado['baixa_inter']
+                    ? 'Lançamento cancelado e boleto cancelado no Banco Inter.'
+                    : 'Lançamento cancelado.');
+
+            if ($resultado['aviso_inter'] !== null) {
+                $redirecionamento->withErrors([
+                    'error' => 'Não foi possível cancelar o boleto no Banco Inter: '.$resultado['aviso_inter'],
+                ]);
+            }
+
+            return $redirecionamento;
         } catch (RegraNegocioException $e) {
             return redirect()
                 ->route('assinaturas.show', [$cliente, $assinatura])

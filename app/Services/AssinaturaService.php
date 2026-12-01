@@ -9,10 +9,12 @@ use App\Enums\SituacaoCliente;
 use App\Enums\SituacaoLancamento;
 use App\Exceptions\RegraNegocioException;
 use App\Models\Assinatura;
+use App\Models\FilaEmissao;
 use App\Models\Lancamento;
 use App\Repositories\Contracts\AssinaturaRepositoryInterface;
 use App\Repositories\Contracts\ClienteRepositoryInterface;
 use App\Repositories\Contracts\LancamentoRepositoryInterface;
+use App\Services\Inter\Contracts\CobrancaInterInterface;
 use App\Services\Inter\ExcecaoInter;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
@@ -225,10 +227,12 @@ class AssinaturaService
     }
 
     /**
-     * Registra o pagamento de um lançamento em aberto.
+     * Registra o pagamento de um lançamento em aberto e baixa o boleto no Banco Inter quando já emitido.
      * $dataPagamento é um dia de calendário (Y-m-d) no horário de Brasília.
+     *
+     * @return array{baixa_inter: bool, aviso_inter: ?string}
      */
-    public function registrarPagamento(int $assinaturaId, int $lancamentoId, string $dataPagamento): void
+    public function registrarPagamento(int $assinaturaId, int $lancamentoId, string $dataPagamento): array
     {
         $lancamento = $this->lancamentoAberto(
             $assinaturaId,
@@ -240,12 +244,17 @@ class AssinaturaService
             $lancamento,
             $this->dataHora->paraUtc($dataPagamento.' 00:00:00'),
         );
+
+        return $this->baixarBoletoNoInter($lancamento, 'Pago fora do boleto');
     }
 
     /**
-     * Cancela um lançamento em aberto. O registro permanece no histórico.
+     * Cancela um lançamento em aberto e cancela o boleto no Banco Inter quando já emitido.
+     * O registro permanece no histórico.
+     *
+     * @return array{baixa_inter: bool, aviso_inter: ?string}
      */
-    public function cancelarLancamento(int $assinaturaId, int $lancamentoId): void
+    public function cancelarLancamento(int $assinaturaId, int $lancamentoId): array
     {
         $lancamento = $this->lancamentoAberto(
             $assinaturaId,
@@ -254,6 +263,41 @@ class AssinaturaService
         );
 
         $this->lancamentoRepository->cancelar($lancamento);
+
+        return $this->baixarBoletoNoInter($lancamento, 'Cancelado no painel');
+    }
+
+    /**
+     * @return array{baixa_inter: bool, aviso_inter: ?string}
+     */
+    private function baixarBoletoNoInter(Lancamento $lancamento, string $motivo): array
+    {
+        FilaEmissao::query()
+            ->where('lancamento_id', $lancamento->id)
+            ->whereNull('processado_em')
+            ->update([
+                'reservado_em' => null,
+                'prioridade' => false,
+                'processado_em' => now(),
+            ]);
+
+        if ($lancamento->codigo_solicitacao === null) {
+            return ['baixa_inter' => false, 'aviso_inter' => null];
+        }
+
+        try {
+            $cobranca = app(CobrancaInterInterface::class);
+        } catch (ExcecaoInter) {
+            return ['baixa_inter' => false, 'aviso_inter' => null];
+        }
+
+        try {
+            $cobranca->cancelar($lancamento->codigo_solicitacao, $motivo);
+        } catch (ExcecaoInter $excecao) {
+            return ['baixa_inter' => false, 'aviso_inter' => $excecao->getMessage()];
+        }
+
+        return ['baixa_inter' => true, 'aviso_inter' => null];
     }
 
     /**
