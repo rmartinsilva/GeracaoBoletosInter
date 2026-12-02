@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Painel;
 
 use App\Enums\SituacaoCliente;
 use App\Exceptions\RegraNegocioException;
+use App\Http\Requests\Painel\RegistrarPagamentoRequest;
 use App\Http\Requests\Painel\StoreCobrancaAvulsaRequest;
 use App\Services\ClienteService;
 use App\Services\CobrancaAvulsaService;
@@ -74,6 +75,84 @@ class CobrancaAvulsaController extends PainelController
         return redirect()
             ->route('clientes.show', $cliente)
             ->with('success', $this->mensagem($resumo));
+    }
+
+    public function registrarPagamento(RegistrarPagamentoRequest $request, int $cliente, int $lancamento): RedirectResponse
+    {
+        $this->checkPermissionOrFail('cliente_editar');
+
+        if (! $this->clienteService->buscarPorId($cliente)) {
+            return $this->clienteAusente();
+        }
+
+        try {
+            $resultado = $this->cobrancaAvulsaService->registrarPagamento(
+                $cliente,
+                $lancamento,
+                $request->validated('data_pagamento'),
+            );
+
+            $redirecionamento = redirect()
+                ->route('clientes.show', $cliente)
+                ->with('success', $resultado['baixa_inter']
+                    ? 'Pagamento registrado e boleto baixado no Banco Inter.'
+                    : 'Pagamento registrado.');
+
+            if ($resultado['aviso_inter'] !== null) {
+                $redirecionamento->withErrors([
+                    'error' => 'Não foi possível baixar o boleto no Banco Inter: '.$resultado['aviso_inter'],
+                ]);
+            }
+
+            return $redirecionamento;
+        } catch (RegraNegocioException $excecao) {
+            return redirect()
+                ->route('clientes.show', $cliente)
+                ->withErrors(['error' => $excecao->getMessage()]);
+        } catch (\Exception $excecao) {
+            report($excecao);
+
+            return redirect()
+                ->route('clientes.show', $cliente)
+                ->withErrors(['error' => 'Erro ao registrar pagamento: '.$excecao->getMessage()]);
+        }
+    }
+
+    public function cancelar(int $cliente, int $lancamento): RedirectResponse
+    {
+        $this->checkPermissionOrFail('cliente_editar');
+
+        if (! $this->clienteService->buscarPorId($cliente)) {
+            return $this->clienteAusente();
+        }
+
+        try {
+            $resultado = $this->cobrancaAvulsaService->cancelar($cliente, $lancamento);
+
+            $redirecionamento = redirect()
+                ->route('clientes.show', $cliente)
+                ->with('success', $resultado['baixa_inter']
+                    ? 'Cobrança avulsa cancelada e boleto cancelado no Banco Inter.'
+                    : 'Cobrança avulsa cancelada.');
+
+            if ($resultado['aviso_inter'] !== null) {
+                $redirecionamento->withErrors([
+                    'error' => 'Não foi possível cancelar o boleto no Banco Inter: '.$resultado['aviso_inter'],
+                ]);
+            }
+
+            return $redirecionamento;
+        } catch (RegraNegocioException $excecao) {
+            return redirect()
+                ->route('clientes.show', $cliente)
+                ->withErrors(['error' => $excecao->getMessage()]);
+        } catch (\Exception $excecao) {
+            report($excecao);
+
+            return redirect()
+                ->route('clientes.show', $cliente)
+                ->withErrors(['error' => 'Erro ao cancelar cobrança avulsa: '.$excecao->getMessage()]);
+        }
     }
 
     /**

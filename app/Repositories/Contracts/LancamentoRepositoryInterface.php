@@ -39,6 +39,11 @@ interface LancamentoRepositoryInterface
     public function listarAvulsas(int $clienteId): Collection;
 
     /**
+     * Cobrança avulsa deste cliente, ou null se o id não pertencer a ele.
+     */
+    public function buscarAvulsaDoCliente(int $clienteId, int $lancamentoId): ?Lancamento;
+
+    /**
      * Lançamento desta assinatura, ou null se o id não pertencer a ela.
      */
     public function buscarDaAssinatura(int $assinaturaId, int $lancamentoId): ?Lancamento;

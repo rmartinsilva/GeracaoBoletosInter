@@ -158,14 +158,24 @@
                         <th class="painel-table-th">Vencimento</th>
                         <th class="painel-table-th">Situação</th>
                         <th class="painel-table-th">Boleto</th>
+                        <th class="painel-table-th">Ações</th>
                     </tr>
                 </thead>
                 <tbody class="painel-table-body">
+                    @php
+                        $hoje = $dataHora->agora()->toDateString();
+                    @endphp
                     @forelse ($cobrancasAvulsas as $cobranca)
                         @php
                             $vencido = $cobranca->situacao === \App\Enums\SituacaoLancamento::Aberto
-                                && $cobranca->vencimento->toDateString() < $dataHora->agora()->toDateString();
+                                && $cobranca->vencimento->toDateString() < $hoje;
                             $rotuloSituacao = $vencido ? 'Vencido' : $cobranca->situacao->rotulo();
+                            $classeBadgeAvulsa = match (true) {
+                                $vencido => 'badge-danger',
+                                $cobranca->situacao === \App\Enums\SituacaoLancamento::Pago => 'badge-success',
+                                $cobranca->situacao === \App\Enums\SituacaoLancamento::Cancelado => 'badge-warning',
+                                default => 'badge-primary',
+                            };
                         @endphp
                         <tr class="painel-table-row">
                             <td class="painel-table-td">
@@ -178,7 +188,7 @@
                                 <div class="text-sm painel-text-primary">{{ $dataHora->formatarData($cobranca->vencimento) }}</div>
                             </td>
                             <td class="painel-table-td whitespace-nowrap">
-                                <span class="badge badge-primary">{{ $rotuloSituacao }}</span>
+                                <span class="badge {{ $classeBadgeAvulsa }}">{{ $rotuloSituacao }}</span>
                             </td>
                             <td class="painel-table-td">
                                 @if ($cobranca->email_enviado_em)
@@ -191,10 +201,29 @@
                                     <div class="text-sm painel-text-secondary">—</div>
                                 @endif
                             </td>
+                            <td class="painel-table-td">
+                                @if ($cobranca->situacao === \App\Enums\SituacaoLancamento::Aberto && in_array('cliente_editar', $listaPermissoes))
+                                    <div class="flex flex-col gap-3 py-1">
+                                        <form action="{{ route('cobrancas-avulsas.pagamento', [$cliente->id, $cobranca->id]) }}" method="POST" class="flex flex-wrap items-center gap-2">
+                                            @csrf
+                                            <input type="date"
+                                                   name="data_pagamento"
+                                                   aria-label="Data do pagamento"
+                                                   value="{{ $hoje }}"
+                                                   class="painel-input painel-focus-ring max-w-[11rem]">
+                                            <button type="submit" class="painel-btn-primary">Registrar pagamento</button>
+                                        </form>
+                                        <form action="{{ route('cobrancas-avulsas.cancelar', [$cliente->id, $cobranca->id]) }}" method="POST" onsubmit="return confirm('Cancelar esta cobrança avulsa? Se já houver boleto emitido, ele será cancelado no Banco Inter.');">
+                                            @csrf
+                                            <button type="submit" class="painel-btn-action-delete">Cancelar</button>
+                                        </form>
+                                    </div>
+                                @endif
+                            </td>
                         </tr>
                     @empty
                         <tr>
-                            <td colspan="5" class="painel-table-td text-center painel-text-secondary">
+                            <td colspan="6" class="painel-table-td text-center painel-text-secondary">
                                 <p class="text-sm">Nenhuma cobrança avulsa.</p>
                             </td>
                         </tr>

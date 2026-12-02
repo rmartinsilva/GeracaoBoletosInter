@@ -69,6 +69,8 @@ Route::middleware('web')->group(function () {
         Route::controller(Painel\CobrancaAvulsaController::class)->group(function () {
             Route::get('/clientes/{cliente}/cobrancas-avulsas/criar', 'create')->whereNumber('cliente')->name('cobrancas-avulsas.create');
             Route::post('/clientes/{cliente}/cobrancas-avulsas', 'store')->whereNumber('cliente')->name('cobrancas-avulsas.store');
+            Route::post('/clientes/{cliente}/cobrancas-avulsas/{lancamento}/pagamento', 'registrarPagamento')->whereNumber('cliente')->whereNumber('lancamento')->name('cobrancas-avulsas.pagamento');
+            Route::post('/clientes/{cliente}/cobrancas-avulsas/{lancamento}/cancelar', 'cancelar')->whereNumber('cliente')->whereNumber('lancamento')->name('cobrancas-avulsas.cancelar');
         });
 
         // Assinaturas e lançamentos do cliente

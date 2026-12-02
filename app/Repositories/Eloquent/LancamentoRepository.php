@@ -71,6 +71,15 @@ class LancamentoRepository implements LancamentoRepositoryInterface
             ->get();
     }
 
+    public function buscarAvulsaDoCliente(int $clienteId, int $lancamentoId): ?Lancamento
+    {
+        return $this->model->newQuery()
+            ->whereNull('assinatura_id')
+            ->where('cliente_id', $clienteId)
+            ->whereKey($lancamentoId)
+            ->first();
+    }
+
     public function buscarDaAssinatura(int $assinaturaId, int $lancamentoId): ?Lancamento
     {
         return $this->model->newQuery()

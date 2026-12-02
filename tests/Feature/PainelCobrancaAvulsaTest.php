@@ -3,14 +3,18 @@
 namespace Tests\Feature;
 
 use App\Enums\SituacaoCliente;
+use App\Enums\SituacaoLancamento;
 use App\Mail\CobrancaEmitida;
+use App\Models\Acesso;
 use App\Models\Assinatura;
 use App\Models\Cliente;
+use App\Models\Grupo;
 use App\Models\Lancamento;
 use App\Models\Usuario;
 use App\Services\Inter\ConfiguracaoInter;
 use Database\Seeders\PermissoesSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
@@ -194,6 +198,98 @@ class PainelCobrancaAvulsaTest extends TestCase
             ->assertSessionHasErrors(['vencimento' => 'O vencimento não pode ser anterior a hoje.']);
 
         $this->assertSame(0, Lancamento::query()->count());
+    }
+
+    public function test_cancelar_cobranca_avulsa_cancela_tambem_no_banco_inter(): void
+    {
+        $this->travelTo('2031-06-15 15:00:00');
+        $cliente = Cliente::factory()->comPagador()->create();
+        $avulsa = Lancamento::factory()->create([
+            'assinatura_id' => null,
+            'cliente_id' => $cliente->id,
+            'descricao' => 'Serviço extra',
+            'competencia' => '2031-06-01',
+            'vencimento' => '2031-06-20',
+            'valor' => 300,
+            'codigo_solicitacao' => self::CODIGO,
+        ]);
+
+        Http::fake([
+            self::BASE.'/oauth/v2/token' => Http::response(['access_token' => 'token-teste', 'expires_in' => 3600]),
+            self::BASE.'/cobranca/v3/cobrancas/'.self::CODIGO.'/cancelar' => Http::response('', 202),
+        ]);
+
+        $this->comoAdmin()
+            ->post(route('cobrancas-avulsas.cancelar', [$cliente->id, $avulsa->id]))
+            ->assertRedirect(route('clientes.show', $cliente->id))
+            ->assertSessionHas('success', 'Cobrança avulsa cancelada e boleto cancelado no Banco Inter.')
+            ->assertSessionHasNoErrors();
+
+        $this->assertSame(SituacaoLancamento::Cancelado, $avulsa->fresh()->situacao);
+
+        Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+            && str_ends_with($request->url(), '/cobranca/v3/cobrancas/'.self::CODIGO.'/cancelar')
+            && $request->data()['motivoCancelamento'] === 'Cancelado no painel');
+    }
+
+    public function test_registrar_pagamento_de_cobranca_avulsa_baixa_boleto_no_banco_inter(): void
+    {
+        $this->travelTo('2031-06-15 15:00:00');
+        $cliente = Cliente::factory()->comPagador()->create();
+        $avulsa = Lancamento::factory()->create([
+            'assinatura_id' => null,
+            'cliente_id' => $cliente->id,
+            'descricao' => 'Serviço extra',
+            'competencia' => '2031-06-01',
+            'vencimento' => '2031-06-20',
+            'valor' => 300,
+            'codigo_solicitacao' => self::CODIGO,
+        ]);
+
+        Http::fake([
+            self::BASE.'/oauth/v2/token' => Http::response(['access_token' => 'token-teste', 'expires_in' => 3600]),
+            self::BASE.'/cobranca/v3/cobrancas/'.self::CODIGO.'/cancelar' => Http::response('', 202),
+        ]);
+
+        $this->comoAdmin()
+            ->post(route('cobrancas-avulsas.pagamento', [$cliente->id, $avulsa->id]), [
+                'data_pagamento' => '2031-06-15',
+            ])
+            ->assertRedirect(route('clientes.show', $cliente->id))
+            ->assertSessionHas('success', 'Pagamento registrado e boleto baixado no Banco Inter.')
+            ->assertSessionHasNoErrors();
+
+        $this->assertSame(SituacaoLancamento::Pago, $avulsa->fresh()->situacao);
+
+        Http::assertSent(fn (Request $request): bool => $request->method() === 'POST'
+            && str_ends_with($request->url(), '/cobranca/v3/cobrancas/'.self::CODIGO.'/cancelar')
+            && $request->data()['motivoCancelamento'] === 'Pago fora do boleto');
+    }
+
+    public function test_cancelar_cobranca_avulsa_exige_permissao_de_editar_cliente(): void
+    {
+        $cliente = Cliente::factory()->create();
+        $avulsa = Lancamento::factory()->create([
+            'assinatura_id' => null,
+            'cliente_id' => $cliente->id,
+            'descricao' => 'Serviço extra',
+        ]);
+
+        $usuario = Usuario::query()->create([
+            'login' => 'visualizador',
+            'name' => 'Visualizador',
+            'password' => 'senha123',
+        ]);
+        $grupo = Grupo::query()->create(['descricao' => 'Leitura']);
+        $grupo->acessos()->sync(Acesso::query()->whereIn('key', ['cliente_visualizar'])->pluck('id'));
+        $usuario->grupos()->sync([$grupo->id]);
+
+        $this->actingAs($usuario, 'painel')
+            ->withSession(['permissoes' => $usuario->fresh()->acessos()])
+            ->post(route('cobrancas-avulsas.cancelar', [$cliente->id, $avulsa->id]))
+            ->assertForbidden();
+
+        $this->assertSame(SituacaoLancamento::Aberto, $avulsa->fresh()->situacao);
     }
 
     public function test_cliente_inativo_nao_recebe_cobranca_avulsa(): void
